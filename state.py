@@ -40,6 +40,7 @@ import re
 NAME_CHARS = 40
 DETAIL_CHARS = 64
 MODEL_CHARS = 24  # Characters, its • three bytes: inside kModelChars' 32 bytes
+KIND_CHARS = 24  # A sub-agent's type, as the deck shows it: inside kKindChars' 32 bytes
 TOOL_CHARS = 48
 BODY_BYTES = 2048  # A request's body for a deck whose hello names no `body` (§10.3)
 MAX_BODY_BYTES = 16 * 1024  # The most a hello's `body` is taken at: escaped, it still fits a 40 KB line (§10.1)
@@ -202,6 +203,14 @@ class Ask:
         self.questions, self.part, self.answers = questions, 0, {}
 
 
+def kind_name(agent_type: str) -> str:
+    """A sub-agent's type as the deck shows it (DESIGN.md §10.2): a plugin's namespace dropped, hyphens and underscores
+    as spaces, the first letter capital — `doc-reviewer` "Doc reviewer", `general-purpose` "General purpose",
+    `Explore` as it is."""
+    words = agent_type.rsplit(":", 1)[-1].replace("-", " ").replace("_", " ").strip()
+    return fit(to_glass(words[:1].upper() + words[1:]), KIND_CHARS)
+
+
 class Agent:
     def __init__(self, aid: int, parent: int, name: str, now: float):
         self.id, self.parent, self.name = aid, parent, name
@@ -228,6 +237,8 @@ class Agent:
              "since_s": max(0, int(now - self.since)), "detail": self.detail,
              "context_pct": self.context_pct, "tokens": self.tokens,
              "model": fit(to_glass(" • ".join(x for x in (self.model, self.effort) if x)), MODEL_CHARS)}
+        if self.kind:
+            r["kind"] = kind_name(self.kind)  # A sub-agent's type: what it is, its name being the work (§10.2)
         if not self.active:
             r["active"] = False
         if self.limit:

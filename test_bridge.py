@@ -38,7 +38,7 @@ import install  # noqa: E402
 import pairing  # noqa: E402
 import plugin_state  # noqa: E402
 from replay import load, replay  # noqa: E402
-from state import BODY_BYTES, MAX_BODY_BYTES, STALE_S, Deck, cut_body, model_name, to_glass  # noqa: E402
+from state import BODY_BYTES, MAX_BODY_BYTES, STALE_S, Deck, cut_body, kind_name, model_name, to_glass  # noqa: E402
 from transcripts import Transcripts  # noqa: E402
 from usage_cache import UsageCache  # noqa: E402
 from usage_refresh import UsageRefresh  # noqa: E402
@@ -83,6 +83,16 @@ class Rules(unittest.TestCase):
         out = d.feed("hook", h("PostToolUse", tool_name="Bash"), 2)
         self.assertEqual(out[0], {"type": "close", "id": 1, "reason": "answered_elsewhere"})
         self.assertEqual(out[1]["state"], "working")
+
+    def test_a_sub_agents_record_carries_its_type_as_kind(self):
+        d = Deck()
+        out = d.feed("hook", h("SubagentStart", agent_id="a1", agent_type="doc-reviewer"), 0)
+        sub = [r for r in out if r.get("type") == "agent" and r.get("parent")]
+        self.assertEqual(sub[-1]["kind"], "Doc reviewer")
+        self.assertNotIn("kind", [r for r in out if r.get("type") == "agent" and not r.get("parent")][-1])
+        self.assertEqual(kind_name("general-purpose"), "General purpose")
+        self.assertEqual(kind_name("Explore"), "Explore")
+        self.assertEqual(kind_name("anthropic-skills:code_reviewer"), "Code reviewer")
 
     def test_a_sub_agents_tool_closes_a_request_on_its_session(self):
         d = Deck()

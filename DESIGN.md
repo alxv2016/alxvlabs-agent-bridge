@@ -355,7 +355,7 @@ does with these lines, and its §6 what a record shows on the glass; the code he
 | --- | --- | --- |
 | `hello` | — | Asks the deck for its hello, as a link opens and when the link in use changes (§10.4) |
 | `reset` | — | Everything on the deck forgotten; the snapshot follows: sessions, sub-agents, the usage, open requests and questions |
-| `agent` | `id`, `parent` (0 for a session), `name` (40 characters), `state` (`working`, `needs_you`, `done`, `idle`), `since_s`, `detail` (64), `context_pct`, `tokens`, `model` (24), `active` false for an agent of a previous chat, and `limit` (`five_hour`, `seven_day`, `unknown`) on an agent whose turn a usage limit ended, absent otherwise | A page added or changed — sent only when something but `since_s` changed, the deck counting it up itself (§4). `idle` and `active` go only to a deck of `version` 3 or later; an older one gets `done`. `limit` is on the record that first says `done`, or `idle`, for that turn; `unknown` until the transcript names the window, then that window; gone once the agent works again (§3) |
+| `agent` | `id`, `parent` (0 for a session), `name` (40 characters), `state` (`working`, `needs_you`, `done`, `idle`), `since_s`, `detail` (64), `context_pct`, `tokens`, `model` (24), `kind` (24) on a sub-agent — its type as its agent map names it, humanized for the glass (`doc-reviewer` "Doc reviewer", a plugin's namespace dropped; `kind_name`), its `name` being its task's description — absent on a session, `active` false for an agent of a previous chat, and `limit` (`five_hour`, `seven_day`, `unknown`) on an agent whose turn a usage limit ended, absent otherwise | A page added or changed — sent only when something but `since_s` changed, the deck counting it up itself (§4). `idle` and `active` go only to a deck of `version` 3 or later; an older one gets `done`. `limit` is on the record that first says `done`, or `idle`, for that turn; `unknown` until the transcript names the window, then that window; gone once the agent works again (§3) |
 | `remove` | `id` | A page gone |
 | `usage` | `five_hour_pct`, `five_hour_resets_min`, `seven_day_pct`, `seven_day_resets_min`, each −1 unknown, and `limit` (`five_hour`, `seven_day`, `unknown`) while a usage limit holds, absent otherwise | The plan's two windows (§3). While a limit holds on a known window, that window reads 100 % and its `*_resets_min` counts to the limit's reset; `unknown` — a `StopFailure` with `rate_limit` before the transcript names the window — leaves both windows' figures as they are. The limit goes at its reset or the next prompt |
 | `request` | `id`, `agent`, `tool` (48), `body` (UTF-8 to the deck's hello `body`, else 2048 B), `cut` | A permission request held for the deck (§4) |
@@ -415,6 +415,9 @@ The bridge sets what it sends from the last hello (`Deck.asks_questions`, `Deck.
 an older deck never gets a record it would drop while a hook waits on it.
 
 The hello's `body` needs no version: it says its own size, and a deck that sends none gets 2048 B bodies as before.
+
+The `kind` field on a sub-agent's `agent` (§10.2) needs no version either: a deck that does not read it shows the sub-agent as
+before.
 
 The `limit` field on `agent` and `usage` (§10.2) needs no version: both decks read a record's fields by name and pass
 over one they do not know, and it brings no new `state`, so an older deck shows the limited turn as `done` and the
