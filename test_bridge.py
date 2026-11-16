@@ -38,7 +38,7 @@ import install  # noqa: E402
 import pairing  # noqa: E402
 import plugin_state  # noqa: E402
 from replay import load, replay  # noqa: E402
-from state import BODY_BYTES, MAX_BODY_BYTES, STALE_S, Deck, cut_body, kind_name, model_name, to_glass  # noqa: E402
+from state import BODY_BYTES, GONE_S, MAX_BODY_BYTES, STALE_S, Deck, cut_body, kind_name, model_name, to_glass  # noqa: E402
 from transcripts import Transcripts  # noqa: E402
 from usage_cache import UsageCache  # noqa: E402
 from usage_refresh import UsageRefresh  # noqa: E402
@@ -143,6 +143,7 @@ class Rules(unittest.TestCase):
 
     def test_the_status_lines_tokens_are_context_not_what_was_written(self):
         d = Deck()
+        d.feed("hook", h("SessionStart"), 0)
         out = d.feed("status", {"session_id": "s1", "context_window": {"used_percentage": 8,
                                                                        "total_input_tokens": 15500}}, 0)
         self.assertEqual((out[0]["context_pct"], out[0]["tokens"]), (8, 0))
@@ -210,26 +211,25 @@ class Rules(unittest.TestCase):
         d.tick(STALE_S + 3)
         self.assertEqual(d.agents["a"].state, "working")
 
-    def test_a_sweep_clears_thinking_and_a_grey_chats_new_sub_agent_is_grey(self):
+    def test_a_sweep_clears_thinking_and_a_current_chats_new_sub_agent_is_orange(self):
         d = Deck()
         d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
         d.feed("hook", h("UserPromptSubmit", sid="b"), 1)
         d.feed("hook", h("SessionEnd", sid="b", reason="other"), 2)
         d.feed("hook", h("SubagentStart", sid="a", agent_id="s", agent_type="Plan"), 2)
-        self.assertFalse(d.agents["a/s"].active)
+        self.assertTrue(d.agents["a/s"].active)  # a still at work: current, and so is what it starts
         d.feed("hook", h("SubagentStop", sid="a", agent_id="s", agent_type="Plan"), 3)
         d.tick(STALE_S + 4)
-        self.assertEqual((d.agents["a"].state, d.agents["a"].detail), ("idle", ""))
-
+        self.assertEqual((d.agents["a"].state, d.agents["a"].detail, d.agents["a"].active), ("idle", "", False))
     def test_the_active_chat_ending_leaves_the_next_one_orange(self):
         d = Deck()
         d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
-        d.feed("hook", h("UserPromptSubmit", sid="b"), 1)
-        d.feed("hook", h("SessionEnd", sid="b", reason="other"), 2)
-        d.feed("hook", h("SessionStart", sid="c"), 3)
+        d.feed("hook", h("Stop", sid="a"), 1)
+        d.feed("hook", h("UserPromptSubmit", sid="b"), 2)
+        d.feed("hook", h("SessionEnd", sid="b", reason="other"), 3)
+        d.feed("hook", h("SessionStart", sid="c"), 4)
         self.assertTrue(d.agents["c"].active)
-        self.assertFalse(d.agents["a"].active)  # a previous chat stays one until it is prompted
-
+        self.assertFalse(d.agents["a"].active)  # a previous chat stays one until it speaks
     def test_a_prompt_makes_its_chat_the_active_one_and_a_done_one_idle(self):
         d = Deck()
         d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
@@ -251,45 +251,114 @@ class Rules(unittest.TestCase):
         self.assertEqual((d.agents["a"].state, d.agents["a"].active), ("working", True))
         self.assertEqual((d.agents["b"].state, d.agents["b"].active), ("idle", False))
 
-    def test_a_previous_chat_still_at_work_keeps_its_state_and_ends_idle(self):
+    def test_two_chats_at_work_both_stay_current_with_their_sub_agents(self):
+        d = Deck()
+        d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
+        d.feed("hook", h("SubagentStart", sid="a", agent_id="x", agent_type="Explore"), 0)
+        d.feed("hook", h("UserPromptSubmit", sid="b"), 1)
+        d.feed("hook", h("SubagentStart", sid="b", agent_id="y", agent_type="Plan"), 1)
+        for k in ("a", "a/x", "b", "b/y"):
+            self.assertTrue(d.agents[k].active, k)
+            self.assertNotIn("active", d.agents[k].record(2), k)
+        out = d.feed("hook", h("Stop", sid="a"), 2)
+        self.assertEqual([r["state"] for r in out if r["type"] == "agent"], ["done"])  # its own done, orange
+
+    def test_a_chat_that_finished_goes_grey_when_another_is_prompted(self):
         d = Deck()
         d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
         d.feed("hook", h("UserPromptSubmit", sid="b"), 1)
-        self.assertEqual((d.agents["a"].state, d.agents["a"].active), ("working", False))
-        out = d.feed("hook", h("Stop", sid="a"), 2)
-        self.assertEqual([r["state"] for r in out if r["type"] == "agent"], ["idle"])
-
-    def test_a_chat_taken_over_loses_its_finished_sub_agents_and_greys_the_rest(self):
+        d.feed("hook", h("Stop", sid="a"), 2)
+        self.assertTrue(d.agents["a"].active)  # finished, but nothing has come since
+        d.feed("hook", h("UserPromptSubmit", sid="b"), 3)
+        self.assertEqual((d.agents["a"].state, d.agents["a"].active), ("idle", False))
+    def test_a_chat_with_a_sub_agent_at_work_is_not_taken_over(self):
         d = Deck()
         d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
         d.feed("hook", h("SubagentStart", sid="a", agent_id="done", agent_type="Explore"), 0)
         d.feed("hook", h("SubagentStart", sid="a", agent_id="busy", agent_type="Plan"), 0)
         d.feed("hook", h("SubagentStop", sid="a", agent_id="done", agent_type="Explore"), 1)
+        d.feed("hook", h("Stop", sid="a"), 1)
+        out = d.feed("hook", h("UserPromptSubmit", sid="b"), 2)
+        self.assertFalse([r for r in out if r["type"] == "remove"])
+        self.assertEqual({k: d.agents[k].active for k in ("a", "a/done", "a/busy")},
+                         {"a": True, "a/done": True, "a/busy": True})
+
+    def test_a_chat_taken_over_loses_its_finished_sub_agents(self):
+        d = Deck()
+        d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
+        d.feed("hook", h("SubagentStart", sid="a", agent_id="done", agent_type="Explore"), 0)
+        d.feed("hook", h("SubagentStop", sid="a", agent_id="done", agent_type="Explore"), 1)
+        d.feed("hook", h("Stop", sid="a"), 1)
         gone = d.agents["a/done"].id
         out = d.feed("hook", h("UserPromptSubmit", sid="b"), 2)
         self.assertIn({"type": "remove", "id": gone}, out)
-        self.assertEqual((d.agents["a/busy"].state, d.agents["a/busy"].active), ("working", False))
-
-    def test_a_previous_chats_sub_agent_leaves_as_it_finishes(self):
+        self.assertEqual((d.agents["a"].state, d.agents["a"].active), ("idle", False))
+    def test_a_current_chats_sub_agent_finishes_done_whichever_chat_was_prompted(self):
         d = Deck()
         d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
         d.feed("hook", h("SubagentStart", sid="a", agent_id="busy", agent_type="Plan"), 0)
         d.feed("hook", h("UserPromptSubmit", sid="b"), 1)
-        gone = d.agents["a/busy"].id
         out = d.feed("hook", h("SubagentStop", sid="a", agent_id="busy", agent_type="Plan"), 2)
-        self.assertIn({"type": "remove", "id": gone}, out)
-        self.assertNotIn("a/busy", d.agents)
-
-    def test_a_previous_chats_request_still_opens_and_a_new_chat_appears_grey(self):
+        self.assertFalse([r for r in out if r["type"] == "remove"])
+        self.assertEqual((d.agents["a/busy"].state, d.agents["a/busy"].active), ("done", True))
+    def test_a_chats_request_opens_and_a_new_chat_appears_grey(self):
         d = Deck()
         d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
         d.feed("hook", h("UserPromptSubmit", sid="b"), 1)
         out = d.feed("hook", h("PermissionRequest", sid="a", tool_name="Bash", tool_input={"command": "ls"}), 2)
         self.assertEqual([r["agent"] for r in out if r["type"] == "request"], [d.agents["a"].id])
-        self.assertEqual((d.agents["a"].state, d.agents["a"].active), ("needs_you", False))
+        self.assertEqual((d.agents["a"].state, d.agents["a"].active), ("needs_you", True))
         d.feed("hook", h("SessionStart", sid="c"), 3)
-        self.assertEqual((d.agents["c"].state, d.agents["c"].active), ("idle", False))
+        self.assertEqual((d.agents["c"].state, d.agents["c"].active), ("idle", False))  # opened, nothing done yet
 
+    def test_a_previous_chat_that_speaks_is_current_again(self):
+        d = Deck()
+        d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
+        d.feed("hook", h("Stop", sid="a"), 1)
+        d.feed("hook", h("UserPromptSubmit", sid="b"), 2)
+        self.assertFalse(d.agents["a"].active)
+        d.feed("hook", h("SessionStart", sid="a"), 3)
+        self.assertFalse(d.agents["a"].active)  # opening it again is not work
+        d.feed("hook", h("PreToolUse", sid="a", tool_name="Read", tool_input={}), 4)
+        self.assertEqual((d.agents["a"].state, d.agents["a"].active), ("working", True))
+
+    def test_a_previous_chat_leaves_the_deck_once_quiet(self):
+        d = Deck()
+        d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
+        d.feed("hook", h("SubagentStart", sid="a", agent_id="x", agent_type="Plan"), 0)
+        d.feed("hook", h("SubagentStop", sid="a", agent_id="x", agent_type="Plan"), 0)
+        d.feed("hook", h("SubagentStart", sid="a", agent_id="y", agent_type="Plan"), 0)
+        d.feed("hook", h("Stop", sid="a"), 1)
+        d.agents["a/y"].state = "idle"  # a sub-agent left behind, neither at work nor done
+        d.feed("hook", h("UserPromptSubmit", sid="b"), 10)
+        ids = (d.agents["a/y"].id, d.agents["a"].id)
+        self.assertFalse([r for r in d.tick(10 + GONE_S - 1) if r["type"] == "remove"])
+        out = d.tick(10 + GONE_S)
+        self.assertEqual([r for r in out if r["type"] == "remove"], [{"type": "remove", "id": i} for i in ids])
+        self.assertEqual(sorted(d.agents), ["b"])  # the chat in hand never leaves
+
+    def test_a_quiet_chat_goes_grey_then_leaves(self):
+        d = Deck()
+        d.feed("hook", h("UserPromptSubmit", sid="a"), 0)
+        d.feed("hook", h("UserPromptSubmit", sid="b"), 1)
+        d.feed("hook", h("PreToolUse", sid="b", tool_name="Bash", tool_input={"command": "sleep"}), 2)
+        d.tick(STALE_S)
+        self.assertEqual((d.agents["a"].state, d.agents["a"].active), ("idle", False))
+        self.assertTrue(d.agents["b"].active)  # the chat last prompted is never swept
+        d.tick(STALE_S + GONE_S)
+        self.assertNotIn("a", d.agents)
+
+    def test_a_status_line_puts_no_chat_on_the_deck(self):
+        d = Deck()
+        self.assertEqual(d.feed("status", {"session_id": "old", "session_name": "Last week"}, 0), [])
+        self.assertNotIn("old", d.agents)
+        d.feed("hook", h("UserPromptSubmit", sid="a"), 1)
+        d.feed("hook", h("Stop", sid="a"), 2)
+        d.feed("hook", h("UserPromptSubmit", sid="b"), 3)
+        d.tick(3 + GONE_S)
+        self.assertNotIn("a", d.agents)
+        d.feed("status", {"session_id": "a", "context_window": {"used_percentage": 40}}, 3 + GONE_S + 1)
+        self.assertNotIn("a", d.agents)  # a status line does not bring a chat back
     def test_a_session_ending_removes_its_sub_agents_first(self):
         d = Deck()
         d.feed("hook", h("SubagentStart", agent_id="a1", agent_type="Explore"), 0)
@@ -428,15 +497,14 @@ class Interrupted(unittest.TestCase):
         self.assertEqual(d.feed("transcript", {"session_id": "s1", "interrupted": 4.0}, 5), [])
         self.assertEqual(d.agents["s1"].state, "working")
 
-    def test_a_previous_chats_sub_agent_goes(self):
+    def test_a_current_chats_interrupted_sub_agent_is_done(self):
         d = Deck()
         d.feed("hook", h("UserPromptSubmit", sid="a", prompt="one"), 0)
         d.feed("hook", h("SubagentStart", sid="a", agent_id="x", agent_type="Plan"), 1)
         d.feed("hook", h("UserPromptSubmit", sid="b", prompt="two"), 2)
         out = d.feed("transcript", {"session_id": "a", "agent_id": "x", "interrupted": 3.0}, 3)
-        self.assertEqual(out[0]["type"], "remove")
-        self.assertNotIn("a/x", d.agents)
-
+        self.assertEqual(out[-1]["state"], "done")
+        self.assertTrue(d.agents["a/x"].active)
     @staticmethod
     def line(text, at="2026-10-31T14:54:41.250Z", **kw):
         return {"type": "user", "timestamp": at, "message": {"role": "user", "content": [{"type": "text", "text": text}]},

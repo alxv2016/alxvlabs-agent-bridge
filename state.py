@@ -51,9 +51,14 @@ MAX_ID = 0xFFFF  # Agent::id is a uint16_t, non-zero
 
 WORKING, NEEDS_YOU, DONE, IDLE = "working", "needs_you", "done", "idle"
 
-# How long a previous chat may say it works with no hook. An interrupt sends no `Stop` (§3), and a previous chat has no
-# next prompt to clear it: it would read `working` for good, and the deck could never make room for another.
+# How long a session other than the one last prompted may go with no hook before it is a previous chat, grey on the deck.
+# An interrupt sends no `Stop` (§3), and a chat left alone has no next prompt to clear it: it would read `working` for
+# good, and the deck could never make room for another.
 STALE_S = 600
+
+# How long a previous chat stays on the deck, grey, with no hook — then it and its sub-agents leave: the deck shows the
+# sessions in hand, not every chat ever opened (the developer, 2026-11-15). A hook from it brings it back.
+GONE_S = 600
 
 # Notification types that mean a session waits on the developer (DESIGN.md §3).
 NEEDS_YOU_NOTICES = {"permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"}
@@ -221,7 +226,8 @@ class Agent:
         self.detail, self.context_pct, self.tokens = "", -1, 0
         self.model, self.effort = "", ""  # As Claude Code names them: `Opus 5.5`, `high`
         self.has_status = False  # A status line has given its context: the transcript's is not needed
-        self.active = True  # Of the chat last prompted, or none has been; a previous chat's otherwise
+        self.active = True  # A current session's, or one of its sub-agents'; false for a previous chat's, grey
+        self.grey_at = 0.0  # When it last went grey: GONE_S runs from the later of this and its last hook
         self.limit = ""  # The usage limit that ended its turn: a window, UNKNOWN, or "" for none
         self.limit_line: tuple | None = None  # (window, resets_at, at): a limit line read before StopFailure came
         self.sent = None  # the last record sent, less since_s
@@ -306,6 +312,33 @@ class Deck:
     def _is_active(self, sid: str) -> bool:
         return self.active_sid is None or self.active_sid == sid
 
+    def _family(self, sid: str) -> list[str]:
+        """Session `sid`'s key and its sub-agents'."""
+        return [k for k in self.agents if k == sid or k.startswith(sid + "/")]
+
+    def _in_hand(self, sid: str) -> bool:
+        """Session `sid` or a sub-agent of it is at work, waits on the developer, or has a request open."""
+        held = {k for k, _ in self.requests.values()}
+        return any(self.agents[k].state in (WORKING, NEEDS_YOU) or k in held for k in self._family(sid))
+
+    def _grey(self, sid: str, now: float) -> list[dict]:
+        """Session `sid` becomes a previous chat: grey and idle, its finished sub-agents gone, the rest grey."""
+        out: list[dict] = []
+        for k in self._family(sid):
+            a = self.agents[k]
+            if "/" in k and a.state == DONE:
+                out.append({"type": "remove", "id": self.agents.pop(k).id})
+                continue
+            a.active, a.grey_at = False, now
+            if "/" not in k and a.state == DONE:
+                a.set_state(IDLE, now)
+        return out
+
+    def _wake(self, sid: str) -> None:
+        """Session `sid` spoke: it and its sub-agents are current again, orange on the deck."""
+        for k in self._family(sid):
+            self.agents[k].active = True
+
     def _session(self, sid: str, cwd: str, now: float) -> Agent:
         if sid not in self.agents:
             # Named as Claude Code titles the session once a hook, the status line or the transcript says.
@@ -327,21 +360,16 @@ class Deck:
         return self.agents[key]
 
     def _take_over(self, sid: str, now: float) -> list[dict]:
-        """Session `sid` was prompted: it is the active chat, the rest previous ones, grey on the deck — the developer's
-        choice, 2026-10-30. A chat with nothing left to do is idle, not done, and its finished sub-agents go; what still
-        runs keeps its state and page, and a request it makes opens on the deck all the same (DESIGN.md §3)."""
+        """Session `sid` was prompted: it is the chat last prompted, and every other session with nothing left to do
+        becomes a previous chat — grey and idle, its finished sub-agents gone. A session still at work, waiting on the
+        developer or holding a request stays current, orange with its sub-agents, however many run at once (the
+        developer, 2026-11-15, over 2026-10-30's one active chat; DESIGN.md §3)."""
         out: list[dict] = []
-        if sid == self.active_sid:
-            return out
+        self._wake(sid)
         self.active_sid = sid
-        for k, a in list(self.agents.items()):
-            a.active = k == sid or k.startswith(sid + "/")
-            if a.active or a.state != DONE:
-                continue
-            if "/" in k:
-                out.append({"type": "remove", "id": self.agents.pop(k).id})
-            else:
-                a.set_state(IDLE, now)
+        for k in [k for k, a in self.agents.items() if "/" not in k and k != sid and a.active]:
+            if not self._in_hand(k):
+                out += self._grey(k, now)
         return out
 
     def _actor(self, h: dict, now: float) -> tuple[str, Agent | None]:
@@ -515,20 +543,30 @@ class Deck:
         return self._stale(now) + self._usage(now)
 
     def _stale(self, now: float) -> list[dict]:
-        """A previous chat that says it works and has gone quiet: idle, or gone for a sub-agent, as a `Stop` would."""
+        """Sessions gone quiet. One other than the chat last prompted that has had no hook for STALE_S becomes a
+        previous chat: idle and grey, its sub-agents gone, as a `Stop` would leave it. A previous chat that has had no
+        hook for GONE_S since it went grey leaves the deck with its sub-agents. A request held keeps either from
+        happening (DESIGN.md §3)."""
         out: list[dict] = []
         swept = False
         held = {k for k, _ in self.requests.values()}
-        for k, a in list(self.agents.items()):
-            if a.active or a.state != WORKING or now - a.heard < STALE_S or k in held:
+        for sid in [k for k in self.agents if "/" not in k]:
+            if sid not in self.agents or any(k in held for k in self._family(sid)):
                 continue
-            swept = True
-            if "/" in k:
-                out.append({"type": "remove", "id": self.agents.pop(k).id})
-            else:
+            a = self.agents[sid]
+            if a.active and sid != self.active_sid and now - a.heard >= STALE_S:
+                swept = True
+                for k in self._family(sid):
+                    if "/" in k:
+                        out.append({"type": "remove", "id": self.agents.pop(k).id})
+                a.active, a.grey_at = False, now
                 a.set_state(IDLE, now)
                 if a.detail == "Thinking":
                     a.detail = ""
+            elif not a.active and now - max(a.heard, a.grey_at) >= GONE_S:
+                swept = True
+                for k in sorted(self._family(sid), key=lambda k: k == sid):  # sub-agents first, as SessionEnd
+                    out.append({"type": "remove", "id": self.agents.pop(k).id})
         return out + self._changed(now) if swept else out
 
     def snapshot(self, now: float) -> list[dict]:
@@ -605,6 +643,8 @@ class Deck:
         if a is None:
             return out
         a.heard = self.agents[sid].heard = now  # A sub-agent's hook says its session is alive too
+        if event != "SessionStart":
+            self._wake(sid)  # A previous chat that speaks is current again; opening a chat is not work
         effort = h.get("effort")
         if isinstance(effort, dict) and effort.get("level"):
             a.effort = str(effort["level"])  # On a hook's input since Claude Code documents it there
@@ -714,18 +754,22 @@ class Deck:
         sid = s.get("session_id", "")
         if not sid:
             return []
-        a = self._session(sid, s.get("cwd", ""), now)
-        if s.get("session_name"):
-            a.name = fit(to_glass(s["session_name"]), NAME_CHARS)
         cw = s.get("context_window") if isinstance(s.get("context_window"), dict) else {}
         model = s.get("model") if isinstance(s.get("model"), dict) else {}
         if cw.get("context_window_size") and model.get("id"):
             self.windows[base_model(model["id"])] = int(cw["context_window_size"])
+        if isinstance(s.get("rate_limits"), dict) and s["rate_limits"]:
+            self.rate_limits, self.rate_limits_at = s["rate_limits"], now
+        # A status line keeps no session on the deck: every open chat draws one, however old. Only a hook puts a
+        # session there; a status line names and measures one already shown (the developer, 2026-11-15).
+        a = self.agents.get(sid)
+        if a is None:
+            return []
+        if s.get("session_name"):
+            a.name = fit(to_glass(s["session_name"]), NAME_CHARS)
         if cw.get("used_percentage") is not None:
             a.context_pct = percent(cw["used_percentage"])
             a.has_status = True
-        if isinstance(s.get("rate_limits"), dict) and s["rate_limits"]:
-            self.rate_limits, self.rate_limits_at = s["rate_limits"], now
         return []
 
     def _subagent_status(self, s: dict, now: float) -> list[dict]:

@@ -17,16 +17,15 @@
 {"type": "close", "id": 2, "reason": "answered_elsewhere"}
 {"type": "agent", "id": 1, "parent": 0, "name": "Claude Code", "state": "working", "since_s": 0, "detail": "Write: NOTES.md", "context_pct": 8, "tokens": 0, "model": ""}
 {"type": "agent", "id": 3, "parent": 0, "name": "Claude Code", "state": "idle", "since_s": 0, "detail": "", "context_pct": -1, "tokens": 0, "model": "", "active": false}
-{"type": "remove", "id": 2}
-{"type": "agent", "id": 1, "parent": 0, "name": "Claude Code", "state": "working", "since_s": 2, "detail": "Write: NOTES.md", "context_pct": 8, "tokens": 0, "model": "", "active": false}
 {"type": "agent", "id": 3, "parent": 0, "name": "Claude Code", "state": "working", "since_s": 0, "detail": "Thinking", "context_pct": -1, "tokens": 0, "model": ""}
 {"type": "agent", "id": 3, "parent": 0, "name": "Claude Code", "state": "needs_you", "since_s": 0, "detail": "mcp__github__create_pull_request_with_a_very_long_tool_name", "context_pct": -1, "tokens": 0, "model": ""}
 {"type": "request", "id": 3, "agent": 3, "tool": "mcp__github__create_pull_request_with_a_very_...", "body": "title: Fix\ndraft: True", "cut": false}
 {"type": "close", "id": 3, "reason": "answered_elsewhere"}
 {"type": "agent", "id": 3, "parent": 0, "name": "Claude Code", "state": "done", "since_s": 0, "detail": "mcp__github__create_pull_request_with_a_very_long_tool_name", "context_pct": -1, "tokens": 0, "model": ""}
 {"type": "usage", "five_hour_pct": 24, "five_hour_resets_min": 120, "seven_day_pct": 41, "seven_day_resets_min": 4319}
-{"type": "agent", "id": 1, "parent": 0, "name": "Claude Code", "state": "idle", "since_s": 0, "detail": "Write: NOTES.md", "context_pct": 8, "tokens": 0, "model": "", "active": false}
+{"type": "agent", "id": 1, "parent": 0, "name": "Claude Code", "state": "done", "since_s": 0, "detail": "Write: NOTES.md", "context_pct": 8, "tokens": 0, "model": ""}
 {"type": "usage", "five_hour_pct": 24, "five_hour_resets_min": 119, "seven_day_pct": 41, "seven_day_resets_min": 4319}
 {"type": "agent", "id": 3, "parent": 0, "name": "Claude Code", "state": "done", "since_s": 45, "detail": "mcp__github__create_pull_request_with_a_very_long_tool_name", "context_pct": 20, "tokens": 0, "model": ""}
 {"type": "usage", "five_hour_pct": 31, "five_hour_resets_min": 119, "seven_day_pct": 42, "seven_day_resets_min": 4319}
+{"type": "remove", "id": 2}
 {"type": "remove", "id": 1}
