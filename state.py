@@ -294,6 +294,7 @@ class Deck:
         self.next_agent, self.next_request = 1, 1
         self.rate_limits: dict = {}
         self.rate_limits_at = 0.0  # When they were measured: the newer of a status line and the usage cache wins
+        self.resets_seen: set = set()  # (window, resets_at) whose reset has asked for a fresh fetch
         self.usage_sent = None
         # The usage limit the account is held at: (window or UNKNOWN, resets_at or None), until it resets or a prompt
         # starts a new turn after it (`limit_cleared`), which a limit line older than does not set again.
@@ -489,6 +490,22 @@ class Deck:
         """Whether a session or sub-agent is working; None once it has gone."""
         a = self.agents.get(f"{sid}/{agent}" if agent else sid)
         return None if a is None else a.state == WORKING
+
+    def busy(self) -> bool:
+        """Whether any agent is at work: the plan's usage moves then (usage_refresh.py)."""
+        return any(a.state == WORKING for a in self.agents.values())
+
+    def reset_passed(self, now: float) -> bool:
+        """True once for each window whose `resets_at` has passed since the figures came: a fresh fetch has the new
+        window's share, where the deck shows none until one comes (DESIGN.md §3)."""
+        passed = False
+        for name in ("five_hour", "seven_day"):
+            w = self.rate_limits.get(name) if isinstance(self.rate_limits, dict) else None
+            at = w.get("resets_at") if isinstance(w, dict) else None
+            if at is not None and float(at) <= now and (name, at) not in self.resets_seen:
+                self.resets_seen.add((name, at))
+                passed = True
+        return passed
 
     def _usage(self, now: float) -> list[dict]:
         if self.limit is not None and self.limit[1] is not None and now >= self.limit[1]:

@@ -41,7 +41,7 @@ from replay import load, replay  # noqa: E402
 from state import BODY_BYTES, GONE_S, MAX_BODY_BYTES, STALE_S, Deck, cut_body, kind_name, model_name, to_glass  # noqa: E402
 from transcripts import Transcripts  # noqa: E402
 from usage_cache import UsageCache  # noqa: E402
-from usage_refresh import UsageRefresh  # noqa: E402
+from usage_refresh import AFTER_TURN_S, BUSY_S, MIN_GAP_S, UsageRefresh  # noqa: E402
 import serial_link  # noqa: E402
 import wifi  # noqa: E402
 import net_link  # noqa: E402
@@ -897,6 +897,44 @@ class Refresh(unittest.TestCase):
             with open(mark) as f:
                 self.assertIn("-p /usage", f.read())
         self.assertFalse(UsageRefresh(0, lambda: True, claude="/bin/true").start())
+
+    def test_a_run_is_due_hourly_idle_every_five_minutes_at_work_and_soon_after_a_turn(self):
+        busy = [False]
+        r = UsageRefresh(3600, lambda: True, busy=lambda: busy[0], claude="/bin/true")
+        self.assertTrue(r.due(time.time()))  # the first as soon as the deck is there
+        r.last = 1000.0
+        self.assertFalse(r.due(1000 + BUSY_S))
+        self.assertTrue(r.due(1000 + 3600))
+        busy[0] = True
+        self.assertFalse(r.due(1000 + BUSY_S - 1))
+        self.assertTrue(r.due(1000 + BUSY_S))
+        busy[0] = False
+        r.ask(AFTER_TURN_S, now=1010)
+        self.assertFalse(r.due(1010 + AFTER_TURN_S - 1))
+        self.assertTrue(r.due(1010 + AFTER_TURN_S))
+
+    def test_an_ask_never_runs_sooner_than_the_gap(self):
+        r = UsageRefresh(3600, lambda: True, claude="/bin/true")
+        r.last = 1000.0
+        r.ask(now=1001)  # the deck said hello just after a run
+        self.assertFalse(r.due(1000 + MIN_GAP_S - 1))
+        self.assertTrue(r.due(1000 + MIN_GAP_S))
+
+    def test_a_window_reset_asks_once(self):
+        d = Deck()
+        d.feed("status", {"session_id": "s", "rate_limits": {"five_hour": {"used_percentage": 40,
+                                                                           "resets_at": 100}}}, 0)
+        self.assertFalse(d.reset_passed(99))
+        self.assertTrue(d.reset_passed(100))
+        self.assertFalse(d.reset_passed(101))  # the same reset asks once
+
+    def test_busy_is_any_agent_at_work(self):
+        d = Deck()
+        self.assertFalse(d.busy())
+        d.feed("hook", h("UserPromptSubmit"), 0)
+        self.assertTrue(d.busy())
+        d.feed("hook", h("Stop"), 1)
+        self.assertFalse(d.busy())
 
 
 class StatusLine(unittest.TestCase):

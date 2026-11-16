@@ -99,8 +99,9 @@ What it changes, all undone by `python3 install.py --uninstall`:
 
 If you move the folder, run `python3 install.py` again from its new place.
 
-Either way, while it runs the bridge also asks Claude Code for your plan's usage once an hour (below);
-`--refresh-usage 0` turns that off when you run it by hand.
+Either way, while it runs the bridge also asks Claude Code for your plan's usage: as the deck connects, every 5
+minutes while an agent works, 2 minutes after a turn ends, and once an hour otherwise (below); `--refresh-usage 0`
+turns that off when you run it by hand.
 
 ## Check it
 
@@ -160,7 +161,7 @@ By hand it prints each update it sends the deck, and the deck's own log lines as
 | --- | --- |
 | `--serial PATH` | The deck's port, when more than one is plugged in: `/dev/cu.usbmodem*`, or `/dev/cu.wchusbserial*` for a WCH serial chip (with WCH's driver); Linux: `/dev/ttyACM*` |
 | `--hold SECONDS` | How long a request or a question waits for the deck before it is left to Claude Code alone (570) |
-| `--refresh-usage SECONDS` | How often to ask Claude Code for the plan's usage while the deck is attached (3600; 0 never) |
+| `--refresh-usage SECONDS` | How often to ask Claude Code for the plan's usage while the deck is attached and no agent works (3600; 0 never) |
 | `--context-window TOKENS` | The context window to show a VS Code session's share of, for a model the bridge does not know |
 | `--quiet` | Print no updates, only the bridge's and the deck's own lines |
 | `--no-serial` | Run without the deck: print the updates only |
@@ -186,7 +187,7 @@ repo's own build and test scripts do this themselves.
 | The status line reads `deck off` | The bridge is not running: `install.py --status`, then look at the log |
 | Everything shows twice, or the plugin seems to do nothing | Both the plugin and `install.py`'s hooks are in: the plugin's stand aside, so the bridge follows `install.py`'s. Keep one — `python3 install.py --uninstall`, or `/plugin uninstall alxvlabs-agent-deck@alxvlabs` |
 | Requests never reach the deck | Claude Code is approving them itself, in auto mode or by a rule, so no permission prompt exists to send |
-| Usage on the deck lags VS Code's panel | It refreshes hourly; type `/usage` in any terminal `claude` session for fresh figures at once |
+| Usage on the deck lags VS Code's panel | It refreshes every 5 minutes while an agent works and 2 minutes after a turn; type `/usage` in any terminal `claude` session for fresh figures at once |
 | No context share on a VS Code session's page | The bridge does not know that model's window: run one terminal session on it, or pass `--context-window` |
 | `idf.py` cannot open the port | The bridge holds it: release it as above |
 
@@ -197,7 +198,7 @@ repo's own build and test scripts do this themselves.
   that ended a turn; and `~/.claude.json`, of which it keeps only the saved usage figures.
   When the deck's Connect asks: the Mac's saved Wi-Fi networks, and one network's password from the Keychain, after
   macOS's admin prompt.
-- **Sends:** to the deck over the USB cable, and nowhere else. It listens on `127.0.0.1` only. The hourly usage
+- **Sends:** to the deck over the USB cable, and nowhere else. It listens on `127.0.0.1` only. The usage
   refresh is Claude Code's own `/usage`, under your own login.
 
 ## Files

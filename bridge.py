@@ -16,8 +16,9 @@ their context size and a sub-agent's description, for a session in the VS Code e
 line. --context-window gives the window those sessions' context share is taken of, until a terminal session's
 status line has told it for their model. Once a second it looks at Claude Code's state file for a new fetch of the
 plan's usage (usage_cache.py), so the usage rings follow with no terminal session; while the deck is attached it has
-Claude Code fetch that usage every --refresh-usage seconds (usage_refresh.py, `claude -p /usage`, hourly by default and
-once as the deck connects, 0 never), as the VS Code extension does not save its own; --no-usage-cache leaves the file unread and refreshes nothing.
+Claude Code fetch that usage (usage_refresh.py, `claude -p /usage`): as the deck says hello, every 5 minutes while an
+agent works, 2 minutes after a turn ends, as a window resets or a limit is hit, and every --refresh-usage seconds
+otherwise (hourly by default, 0 never), as the VS Code extension does not save its own; --no-usage-cache leaves the file unread and refreshes nothing.
 
 With the deck attached, each permission request is held for its answer, up to --hold seconds; Claude Code's own
 prompt shows meanwhile, and whichever answers first settles it (DESIGN.md §4). A question (AskUserQuestion) is held
@@ -63,7 +64,7 @@ from serial_link import SerialLink
 from state import UNKNOWN, Deck
 from transcripts import Transcripts
 from usage_cache import UsageCache
-from usage_refresh import UsageRefresh
+from usage_refresh import AFTER_TURN_S, BUSY_S, UsageRefresh
 
 KINDS = {"/hook": "hook", "/status": "status", "/subagent-status": "subagent-status"}
 MAX_INPUT = 1 << 20
@@ -172,6 +173,7 @@ class Bridge:
         self.link: Link | None = None   # The link the deck talks on now: the last to open, the cable first
         self.links: list[Link] = []
         self.named: dict | None = None  # The attached deck's `id`, `board` and `link`, from a version 4 hello
+        self.refresh: UsageRefresh | None = None  # Keeps the plan's usage fresh: asked as turns end and the deck connects
         self.said = ""  # What the log last said of the deck's names
         self.lost_count = 0  # Each loss and each hello counts one: a grace let go only if nothing came since
         self.mac = wifi.Mac()  # What the deck's Connect asks macOS; a fake in the tests
@@ -234,6 +236,8 @@ class Bridge:
                                                                   or not getattr(self.link, "connected", False)):
                 with self.lock:
                     self.link = source  # The deck speaks on this link: the cable always, another while none is open
+            if self.refresh is not None:
+                self.refresh.ask()  # The deck back: its usage as of now, not as of the last hourly run
             with self.lock:
                 self.lost_count += 1  # Back within a grace: what is held stays held, and goes out in the snapshot
                 version = r["version"] if isinstance(r.get("version"), int) else 0
@@ -454,7 +458,11 @@ class Bridge:
                 whose = (data.get("session_id"), data.get("agent_id"))
                 self.turns[whose] = {k: data[k] for k in ("session_id", "agent_id", "agent_type", "transcript_path",
                                                           "agent_transcript_path") if k in data}
+                if self.refresh is not None and data.get("hook_event_name") in ("Stop", "SubagentStop"):
+                    self.refresh.ask(AFTER_TURN_S)  # The turn's usage, counted by then
                 if data.get("hook_event_name") == "StopFailure":
+                    if self.refresh is not None:
+                        self.refresh.ask()  # A limit hit: the windows as they stand
                     # The transcript first: a usage limit's line already there gives the record that first says
                     # `done` its window. Else it is read on a few seconds, as the hook can come before it is flushed.
                     inputs = read + inputs
@@ -561,7 +569,14 @@ class Bridge:
             self.take("usage-cache", cached)
         self.watch_transcripts()
         with self.lock:
-            self.emit(self.deck.tick(time.time()))
+            now = time.time()
+            self.emit(self.deck.tick(now))
+            if self.refresh is not None and self.deck.reset_passed(now):
+                self.refresh.ask()  # A window reset: its new share, where the deck shows none until a fetch
+
+    def busy(self) -> bool:
+        with self.lock:
+            return self.deck.busy()
 
     def emit(self, records: list[dict]) -> None:
         for r in records:
@@ -701,9 +716,13 @@ def main() -> int:
         net = NetLink(pairing.paired, pairing.load, on_log=lambda line: print(f"bridge: {line}", file=sys.stderr))
         bridge.attach(net)
         net.start()
-        if not args.no_usage_cache and UsageRefresh(args.refresh_usage, bridge.device_ready).start():
-            print(f"bridge: refreshing the plan's usage every {args.refresh_usage:g} s while the deck is attached",
-                  file=sys.stderr)
+        if not args.no_usage_cache:
+            refresh = UsageRefresh(args.refresh_usage, bridge.device_ready, busy=bridge.busy,
+                                   log=lambda line: print(f"bridge: {line}", file=sys.stderr))
+            if refresh.start():
+                bridge.refresh = refresh
+                print(f"bridge: refreshing the plan's usage as the deck connects, every {BUSY_S} s while an agent works, "
+                      f"{AFTER_TURN_S} s after a turn, and every {args.refresh_usage:g} s otherwise", file=sys.stderr)
     server.RequestHandlerClass = handler(bridge)
     watch = PluginWatch(args.plugin) if args.plugin else None
     stopped: dict[str, str] = {}
