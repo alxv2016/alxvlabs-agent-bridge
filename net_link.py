@@ -1,16 +1,19 @@
-"""The bridge's side of the link over Wi-Fi (DESIGN.md §9, §10.6; the knob's AGENT_DECK §19.9): the paired deck
-found by its name, TLS with its certificate pinned, the deck's challenge answered, then the same `@deck` lines as on
-the cable.
+"""The bridge's side of the link over Wi-Fi (DESIGN.md §9, §10.6, §10.7; the knob's AGENT_DECK §19.9): one paired
+deck found by its name, TLS with its certificate pinned, the deck's challenge answered, then the same `@deck` lines as
+on the cable.
 
-    link = NetLink(pairings=pairing.paired, load=pairing.load)
-    bridge.attach(link)                      # its records and its loss come back with the link
-    link.start()
+    link = NetLink(pairing.paired, pairing.load, deck_id="3f2a")  # one link per paired deck
+    bridge.attach(link)                      # its records and its loss come back with the link; the bridge says
+    link.start()                             # whether it is wanted and whether the cable has its deck
     link.pause(True)                         # a deck on the cable: the cable wins, and this link stands down
+    link.stand_by()                          # not the active deck: `standby`, the session dropped STANDBY_KEEP_S on
 
-A session: TLS to `<host>:<port>` from the deck's pairing, the certificate's SHA-256 compared with the one pinned (no
-CA is trusted); the deck's `agentdeck-challenge <nonce>` answered with `agentdeck-answer <HMAC-SHA256 of the nonce
-under the shared key>`; its `agentdeck-ok`; then lines both ways, written and read on one thread, as an SSL socket is
-no place for two. A deck not there, or a session lost, is tried again every RETRY_S. Standard library only.
+A session: TLS to `<host>:<port>` from the deck's pairing — its `address` when the name does not resolve — the
+certificate's SHA-256 compared with the one pinned (no CA is trusted); the deck's `agentdeck-challenge <nonce>` answered
+with `agentdeck-answer <HMAC-SHA256 of the nonce under the shared key>`; its `agentdeck-ok`; then lines both ways,
+written and read on one thread, as an SSL socket is no place for two. A deck wanted but not there, or a session lost,
+is tried again every RETRY_S. With no `deck_id` the link serves the last deck paired, always wanted. Standard library
+only.
 """
 
 from __future__ import annotations
@@ -35,10 +38,13 @@ SETTLE_S = 2.0       # let loose by the cable going, this link waits this long f
                      # session for the moment between, ended at once as the cable opens again
 CONNECT_S = 10.0     # the TCP connect and the TLS handshake; a dimmed deck runs slower (AGENT_DECK §14)
 AUTH_S = 10.0        # the challenge, from the handshake done
+STANDBY_KEEP_S = 30.0  # a deck not active keeps its session this long after its `standby`, or after it opened if it
+                       # never says hello, then it is dropped: its battery is the owner's choice (DESIGN.md §10.6)
 POLL_S = 0.05        # how long the thread waits on the socket before it sends what is queued
 OUT_LINES = 256      # lines waiting for the deck; past it a line is dropped, as on the cable
 MAX_LINE = 41 * 1024  # a line past this is dropped: the deck's longest is 40 KB (its kMaxLine)
 CHALLENGE, ANSWER, AUTH_OK = b"agentdeck-challenge ", b"agentdeck-answer ", b"agentdeck-ok"
+STANDBY = {"type": "standby"}  # "You are not the active deck" (DESIGN.md §10.2)
 
 
 def answer(challenge_line: bytes, key_hex: str) -> bytes | None:
@@ -64,27 +70,77 @@ class NetLink(Link):
     kind = WIFI
     grace_s = GRACE_S
 
-    def __init__(self, pairings, load, on_record=None, on_open=None, on_lost=None, on_log=None):
+    def __init__(self, pairings, load, on_record=None, on_open=None, on_lost=None, on_log=None,
+                 deck_id: str | None = None):
         self.pairings, self.load = pairings, load  # the ids paired; one's record from the Keychain
+        self.deck_id = deck_id  # The deck this link reaches; None: the last paired
+        self.version = 0  # The version of the deck's hello in this session, which the bridge reads
         self.on_record, self.on_open, self.on_lost, self.on_log = on_record, on_open, on_lost, on_log
         self.path: str | None = None
         self.sock: ssl.SSLSocket | None = None
         self.out: queue.Queue[bytes] = queue.Queue(OUT_LINES)
         self.paused = False
         self.stopping = False
-        self.standby = lambda: False  # Whether another link has the deck now: the bridge sets it as it attaches this
+        self.cable_has_deck = lambda: False  # Whether the cable may have this deck now: the bridge sets it, attaching
+        self.wanted = lambda: True  # Whether to look for the deck now: the bridge sets it as it attaches this
+        self.drop_at: float | None = None  # time.monotonic() at which this session, its deck not active, ends
+        self.loaded: tuple[str, dict | None] | None = None  # (deck id, its pairing): read once (DESIGN.md §9)
+        self.told = False  # This session's deck told `standby`
         self.wake = threading.Event()
         self.settle_until = 0.0  # time.monotonic() before which this link, let loose, does not connect
         self.miss: tuple[str, int | None] | None = None  # Why the last try did not reach the deck: (why, errno)
-        self.told: str | None = None  # The miss last logged: a deck not reached is said once a reason, not every try
+        self.said: str | None = None  # The miss last logged: a deck not reached is said once a reason, not every try
 
     @property
     def connected(self) -> bool:
         return self.sock is not None
 
     def reachable(self) -> bool:
-        """Whether a deck is paired, so this link may reach it once the cable goes."""
-        return bool(self.pairings())
+        """Whether its deck is paired, so this link may reach it once the cable goes."""
+        ids = self.pairings()
+        return self.deck_id in ids if self.deck_id else bool(ids)
+
+    def forget(self) -> None:
+        """The pairing read again at the next try: the deck paired anew."""
+        self.loaded = None
+
+    def pairing(self, deck_id: str) -> dict | None:
+        """The deck's pairing, read from the Keychain once — again only after `forget()`, or after the deck served
+        another certificate or refused the answer — so nothing a deck or the network does makes the link read it every
+        try (DESIGN.md §9). A read that found nothing is not kept: a Keychain still locked at login, or a refused read,
+        is tried again at the next try rather than leaving the deck unreachable until the bridge restarts."""
+        if self.loaded is None or self.loaded[0] != deck_id:
+            record = self.load(deck_id)
+            if record is None:
+                return None
+            self.loaded = (deck_id, record)
+        return self.loaded[1]
+
+    def poke(self) -> None:
+        """Look for the deck now, not at the next RETRY_S: the bridge wants it."""
+        self.wake.set()
+
+    def keep_for(self, seconds: float | None = None) -> None:
+        """This session's deck is not the active one: the session ends `seconds` (STANDBY_KEEP_S) from now."""
+        self.drop_at = time.monotonic() + (STANDBY_KEEP_S if seconds is None else seconds)
+
+    def stand_by(self, again: bool = False) -> None:
+        """`standby` to this session's deck — once a session, or `again` to answer its refused `use` — and the session
+        dropped STANDBY_KEEP_S after it."""
+        if self.sock is None or (self.told and not again):
+            return
+        self.told = True
+        self.send(STANDBY)
+        self.keep_for()
+
+    def activate(self) -> None:
+        """This session's deck is the active one: kept, and told `standby` again only after another switch."""
+        self.drop_at, self.told = None, False
+
+    def drop(self) -> None:
+        """The session ended at once: a deck not active that cannot be told so (DESIGN.md §10.5)."""
+        self.keep_for(0)
+        self.wake.set()
 
     def pause(self, paused: bool) -> None:
         """A deck on the cable: this link stands down, its session closed; False: it looks for the deck again, once the
@@ -92,7 +148,7 @@ class NetLink(Link):
         if self.paused and not paused:
             self.settle_until = time.monotonic() + SETTLE_S
         if paused:
-            self.told = None  # Let loose again later, a deck still not reached is said again
+            self.said = None  # Let loose again later, a deck still not reached is said again
         self.paused = paused
         self.wake.set()
 
@@ -134,8 +190,21 @@ class NetLink(Link):
     def connect(self, deck_id: str, record: dict) -> tuple[ssl.SSLSocket, bytes] | None:
         """TLS to the deck, pinned, and its challenge answered: the session and what came after the deck's ok; None
         when it is not there or not the deck paired, and `miss` says why."""
+        self.path = None
         try:
             raw = socket.create_connection((record["host"], record["port"]), timeout=CONNECT_S)
+            self.path = f"{record['host']}:{record['port']}"
+        except socket.gaierror as e:
+            # The deck's `.local` name not resolved: the address it last said, when the pairing keeps one (DESIGN.md §9)
+            if not record.get("address"):
+                self.miss = (f"{type(e).__name__}: {e.strerror or e}", e.errno)
+                return None
+            try:
+                raw = socket.create_connection((record["address"], record["port"]), timeout=CONNECT_S)
+            except OSError as e:
+                self.miss = (f"{type(e).__name__}: {e.strerror or e}", e.errno)
+                return None
+            self.path = f"{record['address']}:{record['port']}"
         except OSError as e:
             self.miss = (f"{type(e).__name__}: {e.strerror or e}", e.errno)
             return None
@@ -146,6 +215,7 @@ class NetLink(Link):
             tls = context.wrap_socket(raw)
             if not pinned(tls.getpeercert(binary_form=True), record["fingerprint"]):
                 self.log(f"the deck {deck_id} served another certificate: not connected")
+                self.loaded = None  # Paired again since, perhaps: its pairing read again at the next try
                 tls.close()
                 return None
             tls.settimeout(AUTH_S)
@@ -159,6 +229,7 @@ class NetLink(Link):
             tls.sendall(reply)
             if self.read_line(tls, buf, 256) != AUTH_OK:
                 self.log(f"the deck {deck_id} refused the answer: not connected")
+                self.loaded = None
                 tls.close()
                 return None
             tls.settimeout(0.0)
@@ -173,6 +244,8 @@ class NetLink(Link):
         Why it ended, for the log."""
         first = True
         while not self.stopping and not self.paused:
+            if self.drop_at is not None and time.monotonic() >= self.drop_at and self.out.empty():
+                return "dropped, the deck not active" if self.told else "dropped, the deck not active and not told"
             try:
                 ready = first or tls.pending() > 0 or bool(select.select([tls], [], [], POLL_S)[0])
                 if ready:
@@ -205,7 +278,7 @@ class NetLink(Link):
 
     def run(self) -> None:
         while not self.stopping:
-            if self.paused or self.standby():
+            if self.paused or self.cable_has_deck() or not self.wanted():
                 self.wake.wait(RETRY_S)
                 self.wake.clear()
                 continue
@@ -215,8 +288,8 @@ class NetLink(Link):
                 self.wake.clear()
                 continue
             ids = self.pairings()
-            deck_id = ids[-1] if ids else None
-            record = self.load(deck_id) if deck_id else None
+            deck_id = self.deck_id or (ids[-1] if ids else None)
+            record = self.pairing(deck_id) if deck_id else None
             self.miss = ("no pairing for it in the Keychain", None) if deck_id and record is None else None
             session = self.connect(deck_id, record) if record else None
             if session is None:
@@ -224,19 +297,20 @@ class NetLink(Link):
                 self.wake.wait(RETRY_S)
                 self.wake.clear()
                 continue
-            self.miss = self.told = None
+            self.miss = self.said = None
             tls, early = session
-            if self.paused or self.standby():  # the cable opened while this one connected: the cable wins
+            if self.paused or self.cable_has_deck():  # the cable opened while this one connected: the cable wins
                 tls.close()
                 continue
-            self.path = f"{record['host']}:{record['port']}"
             self.drain()
+            self.drop_at, self.told, self.version = None, False, 0
             self.sock = tls
             self.log(f"the deck {deck_id} reached over Wi-Fi at {self.path}")
             if self.on_open:
                 self.on_open()
             why = self.carry(tls, early)
             self.sock = None
+            self.drop_at, self.told = None, False
             try:
                 tls.close()
             except OSError:
@@ -250,7 +324,7 @@ class NetLink(Link):
         """Why the paired deck was not reached, logged once a reason: a try fails every RETRY_S, and the log would fill.
         `No route to host` to a deck that answers a ping from Terminal is macOS's Local Network privacy: the bridge runs
         detached, and the permission it gets is that of the app it was started from (DESIGN.md §10.6)."""
-        if deck_id is None or self.miss is None or self.miss[0] == self.told:
+        if deck_id is None or self.miss is None or self.miss[0] == self.said:
             return
         why, err = self.miss
         hint = ""
@@ -258,7 +332,7 @@ class NetLink(Link):
             hint = ("; if the deck answers a ping, macOS is blocking the bridge's local network: allow it in System "
                     "Settings, Privacy & Security, Local Network, or start the bridge again from a session that has it")
         self.log(f"the deck {deck_id} not reached over Wi-Fi: {why}{hint}")
-        self.told = why
+        self.said = why
 
     def drain(self) -> None:
         try:

@@ -36,7 +36,7 @@ number.
 | 7 | [Windows](#7-windows) | What runs there, what does not, the work |
 | 8 | [Open items](#8-open-items) | What is not yet known or built |
 | 9 | [Joining a network from the deck](#9-joining-a-network-from-the-deck) | The Wi-Fi records, the Keychain read, and where the password may go |
-| 10 | [The link](#10-the-link) | The protocol both decks speak: the lines, every record each way, the exchange, the versions, the cable and Wi-Fi |
+| 10 | [The link](#10-the-link) | The protocol both decks speak: the lines, every record each way, the exchange, the versions, the cable and Wi-Fi, several decks with one active, finding them on the network |
 
 ---
 
@@ -73,8 +73,9 @@ flowchart LR
 | `replay.py`, `scrub.py` | Play a recording into records, or check them against a file — `--context-window N` as the bridge was run; clean a recording for the repo — ids, paths and free text replaced, the shape and timing kept |
 | `test_bridge.py`, `fixtures/` | Every `<name>.inputs.jsonl` replayed into its `<name>.records.jsonl`, the rules one by one, the installer, `hook.py` through a running bridge, the plugin's state and its manifests |
 | `wifi.py` | What the deck's Connect asks macOS (§9): the Wi-Fi device (`networksetup -listallhardwareports`), the networks the Mac has saved on it (`networksetup -listpreferredwirelessnetworks`), the deck's scan crossed with them, and one network's password (`security find-generic-password`), each command run as an argument list with its absolute path, never through a shell |
-| `pairing.py` | Each deck's pairing for the link over Wi-Fi (§9): a login-Keychain item per deck — service `alxvlabs-agent-deck`, account the deck's `id` — holding the shared key the bridge made for it, its host, port and the SHA-256 of its certificate; written through `security -i` on stdin with its data as hex, so the key is never in a process's arguments, and read back with `find-generic-password -w`, the item being the bridge's own, so with no prompt; the paired decks' ids, nothing secret, in `~/Library/Application Support/alxvlabs-agent-deck/paired.json`, so the link over Wi-Fi knows whom to look for with no deck on the cable — a deck saying hello on the cable whose pairing the Keychain already holds is added |
-| `net_link.py` | The link over Wi-Fi, a `Link` with a grace of 15 s (`GRACE_S`): the last deck paired found by its host, TLS with its certificate's SHA-256 compared with the one pinned (no CA trusted), the deck's challenge answered with the HMAC-SHA256 of its nonce under the shared key, then the `@deck` lines read and written on one thread, as an SSL socket is no place for two. A deck not there, or a session lost, is tried again every 5 s (`RETRY_S`). It stands down while a deck is on the cable: the cable wins; let loose by the cable going, it waits 2 s (`SETTLE_S`) first, as a cable plugged in can open, close and open again within about 100 ms. Its log says why each session ended |
+| `pairing.py` | Each deck's pairing for the link over Wi-Fi (§9): a login-Keychain item per deck — service `alxvlabs-agent-deck`, account the deck's `id` — holding the shared key the bridge made for it, its host, port, address and the SHA-256 of its certificate; written through `security -i` on stdin with its data as hex, so the key is never in a process's arguments, and read back with `find-generic-password -w`, the item being the bridge's own, so with no prompt; the paired decks' ids, nothing secret, in `~/Library/Application Support/alxvlabs-agent-deck/paired.json`, the one used most recently last (`remember()`, on a deck's `use` and on its hello on the cable), written beside it and moved over it (`os.replace`) so a reader never sees half of it, so the bridge knows whom to look for with no deck on the cable — a deck saying hello on the cable whose pairing the Keychain already holds is added |
+| `net_link.py` | The link over Wi-Fi to one paired deck (`deck_id`), a `Link` with a grace of 15 s (`GRACE_S`), one for each deck paired: the deck found by its host — its address when the name does not resolve — TLS with its certificate's SHA-256 compared with the one pinned (no CA trusted), the deck's challenge answered with the HMAC-SHA256 of its nonce under the shared key, then the `@deck` lines read and written on one thread, as an SSL socket is no place for two. It reads its deck's pairing once — again only after the deck served another certificate or refused the answer, or a new pairing (`forget()`) — and looks for its deck only while the bridge wants it (`wanted`), and a deck wanted but not there, or a session lost, is tried again every 5 s (`RETRY_S`). It stands down while the cable has its deck (`cable_has_deck`): the cable wins; let loose by the cable going, it waits 2 s (`SETTLE_S`) first, as a cable plugged in can open, close and open again within about 100 ms. A deck not active is sent `standby` (`stand_by()`) and its session dropped 30 s on (`STANDBY_KEEP_S`, §10.6). Its log says why each session ended |
+| `browse.py` | The paired decks on the network (§10.7): `/usr/bin/dns-sd -B _agentdeck._tcp` for the instances, and one `dns-sd -L` per paired deck seen for its TXT record's `use=<n>`, each a subprocess read on a thread of its own; browsed again 30 s after `dns-sd` ends (`RESTART_S`). With no `dns-sd` it does not start, and the bridge reaches its decks with no hint. `stop()`, at exit and on SIGTERM, ends every child, and none starts after it |
 | `plugin_state.py` | Whether the plugin is installed and switched on, from Claude Code's own files: `~/.claude/plugins/installed_plugins.json` and the `enabledPlugins` of each install's scope (§5) |
 | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `hooks/hooks.json` | The plugin and the marketplace that lists it, both this folder (`"source": "./"`); every event of §3 running `hook.py hook --plugin` (§5) |
 
@@ -134,7 +135,7 @@ flowchart LR
   terminal. A link with a grace (`Link.grace_s`, about 15 s on Wi-Fi) keeps every held request and question that long
   first, and a deck whose hello comes within it gets them again in the snapshot — a hello read after its link closed
   counts for nothing; a hold begun during the grace keeps its own end, and every hold's end still counts
-  (§10.6).
+  (§10.6). A switch to another deck, at its `use`, is no loss: what is held stays held and goes to it in the snapshot.
 - **The deck says it takes questions**: `hello` with `version` 2 or later turns them on (`asks_questions`), and losing
   the deck — past any grace — turns them off. A deck on older firmware never gets a record it would drop while its hook waits; it keeps
   `needs_you` and the terminal.
@@ -261,6 +262,7 @@ driver — but the bridge does not yet. Until it does, the plugin's hooks never 
 | A request answered in the terminal, in a real session: that a deny's `tool_result` reaches the transcript at once, and whether Claude Code stops the held hook, which decides how fast an allow leaves the deck | Open `[?]` | One allow and one deny in the terminal, with a long-running tool |
 | A question answered on the deck in a real session: Claude Code taking `answers` in `updatedInput` from a `PermissionRequest` hook's `allow`, with a multi-select's labels joined, its terminal prompt going as the deck answers; and what pressing Esc on that prompt leaves behind | Open `[?]` | One real `AskUserQuestion` with the deck attached |
 | A usage limit through the bridge: `StopFailure`'s input with `error` `rate_limit` is read from the docs `[CC]`, the transcript's line from real transcripts `[R]`; neither recorded through the bridge together, so how long after the hook the line is flushed, whether a sub-agent's turn fires its own `StopFailure` with `agent_id`, and whether `rate_limit` also comes for a 429 that is no usage limit — which would leave `limit` `unknown` until the next prompt, there being no line to name a window — are unknown `[?]`. Other `rateLimitType` values, such as a per-model weekly limit, are not read | Open `[?]` | One turn run into a usage limit with `--record` |
+| Several decks, protocol version 5 (§10.6, §10.7): `standby` and `use`, the standby session dropped after `STANDBY_KEEP_S`, and the TXT `use=<n>` counter read through a long-running `dns-sd -L` are tested against stand-in decks and canned `dns-sd` output only; `dns-sd -B`'s lines are as seen `[MAC]` 2026-11-17, and a resolve of a deck with no TXT prints none. That `dns-sd -L` reports a TXT change while it runs, and the version-5 firmware's side, are unseen `[?]` | Open `[?]` | Two version-5 decks paired, one switched to the other by its Connect with a session up and with none |
 | The plugin end to end: installed from the GitHub marketplace, the bridge started by a hook, stopped by a disable and by an uninstall | Open `[?]` | One install from `alxv2016/alxvlabs-agent-bridge` with the deck attached |
 
 ---
@@ -279,7 +281,7 @@ the same one; macOS's own admin prompt guards the password. The flow and the dec
 | `wifi_pick` | Deck | `name`: the one picked with the knob |
 | `wifi` | Bridge | `name`, `password`, `key`: the network to join, `""` for an open one, `secure` false in the scan; and the pairing's shared key, 64 hex digits, new with every network sent |
 | `wifi_paired` | Bridge | No fields: the pairing kept in the Keychain, after a `wifi_status`; the deck's page leaves its bridge step |
-| `wifi_status` | Deck | `id`, `host`, `address`, `port`, `fingerprint`: where a paired deck serving TLS is, and its certificate's SHA-256 to pin; kept in the Keychain only after a key was sent |
+| `wifi_status` | Deck | `id`, `host`, `address`, `port`, `fingerprint`: where a paired deck serving TLS is, and its certificate's SHA-256 to pin; kept in the Keychain only after a key was sent, `address` too when it is an IP address — where the bridge connects when `host` does not resolve |
 | `wifi_error` | Bridge | `reason`: `not_in_reach` — no scanned network saved on the Mac, or a pick never offered; `cancelled` — the admin prompt cancelled, refused or left 120 s; `no_password` — no Keychain item, or any other failure |
 
 - **The Mac's network is found by elimination.** macOS hides the current network's name from a process with no
@@ -306,18 +308,31 @@ the same one; macOS's own admin prompt guards the password. The flow and the dec
   and only for the deck whose hello named that `id`. Its log says `paired with the deck <id> at <host>:<port>,
   certificate <16 hex>…`, never the key. A `wifi_status` with no key sent — a deck rejoining a network it kept — pairs
   nothing.
-- **The deck is reached over Wi-Fi once paired** (`net_link.py`): with no deck on the cable the link looks for the last
-  deck paired and, the session answered, becomes the bridge's link — records, pings and acks go on it, and a hello
-  over it says `link: "wifi"`. A deck opening on the cable makes the cable the bridge's link and stands the Wi-Fi link
-  down; losing the cable lets it look again once the cable has stayed gone 2 s (`SETTLE_S`). A link the deck was not on going lets nothing held go. While the cable is
-  open the Wi-Fi link neither connects nor, connecting as the cable opens, takes over; the link in use lost with another
-  still open falls back to it, the deck asked to say hello there; and a hello on the cable makes it the link. Losing the cable
-  with a deck paired for Wi-Fi waits the Wi-Fi link's grace (`GRACE_S`, 15 s) before letting what is held go, so a deck
-  unplugged to leave the desk gets them back over Wi-Fi in the snapshot. Nothing that
-  reaches the bridge over Wi-Fi can make it read the Keychain: `wifi_join`, `wifi_pick` and `wifi_status` are taken
-  from the cable alone.
+- **Every deck paired is reached over Wi-Fi** (`net_link.py`, one link per deck): with no deck on the cable the active
+  deck's link (§10.6), the session answered, becomes the bridge's link — records, pings and acks go on it, and a hello
+  over it says `link: "wifi"`. A deck opening on the cable makes the cable the bridge's link and stands every Wi-Fi link
+  down; once the cable's hello names its deck, the other decks' links are let loose, and losing the cable lets them all
+  look again once the cable has stayed gone 2 s (`SETTLE_S`). A link the deck was not on going lets nothing held go.
+  While the cable has its deck that deck's Wi-Fi link neither connects nor, connecting as the cable opens, takes over;
+  the link in use lost with the cable still open falls back to it, the deck asked to say hello there — never to another
+  deck's session; and a hello on the cable makes it the link. Losing the cable with that deck paired for Wi-Fi waits
+  the Wi-Fi link's grace (`GRACE_S`, 15 s) before letting what is held go, so a deck unplugged to leave the desk gets
+  them back over Wi-Fi in the snapshot.
+- **The paired ids are kept in the order used**: `paired.json`, most recent last; `remember()` moves a deck last as it
+  is paired, on its `use` and on its hello on the cable, which reads only the file. A deck just paired on the cable is
+  the chosen one (§10.6): unplugged, it is the deck reached. A hello on the cable from a deck not in it reads the
+  Keychain once for its pairing; a hello over Wi-Fi never does.
+- **No record over Wi-Fi reads the Keychain or pairs**: `wifi_join`, `wifi_pick` and `wifi_status` are taken from the
+  cable alone, and `use` (§10.3) never pairs and never reads it. Each Wi-Fi link reads its own deck's pairing — the
+  bridge's own item, with no prompt — once, as it first looks for the deck, and again only after the deck served
+  another certificate or refused the answer, or was paired anew: an mDNS hint, spoofed or not, can make it look for a
+  paired deck, never read the Keychain at every try (§10.7). A read that found nothing — the Keychain still locked at
+  login, a refused read — is not kept: it is tried again at the next try, so the deck is not left unreachable.
 - **The password is held in memory only, and goes on the cable alone.** The `wifi` record is sent straight to the
-  link, not through `emit()`: never on stdout, which is the plugin's log, never in `--record`'s file, which keeps only
+  link, not through `emit()`, and only while the bridge's link is the cable (`wifi_send()`): a deck unplugged while the
+  admin prompt is up, another deck's Wi-Fi session the link by then, and the record is dropped, the log saying only
+  `the deck left the cable: its wifi record dropped`. The same holds for `wifi_choose`, `wifi_paired` and `wifi_error`.
+  It is never on stdout, which is the plugin's log, never in `--record`'s file, which keeps only
   Claude Code's inputs, and so never in `replay.py`'s or `scrub.py`'s. Nothing about a lookup is logged but a failure's
   kind. The neighbours' network names stay out of the log too: a damaged Wi-Fi frame reaches the board's log cut at
   its prefix (`serial_link.log_text()`). The tests use made-up networks and passwords only.
@@ -363,7 +378,8 @@ does with these lines, and its §6 what a record shows on the glass; the code he
 | `question` | `id`, `agent`, `part`, `tool`, `question` (400), `options` (1 to 4 strings, 400 each), `multi` | One part of an `AskUserQuestion`, all parts under one `id` — only to a deck of `version` 2 or later (§4). The knob shows 400 whole; the Nextion deck cuts a question to 240 and an option to 96 (its AGENT_DECK §6) |
 | `close` | `id`, `reason` (`answered_elsewhere`, `timed_out`) | A request or question settled elsewhere, or past its hold |
 | `ack` | `id`, and `part` for a question's | An answer reached the bridge, so the deck stops sending it |
-| `ping` | — | Every 2 s (`PING_S`) while a deck is there |
+| `ping` | — | Every 2 s (`PING_S`) to the active deck |
+| `standby` | — | "You are not the active deck" (§10.6), only to a deck of `version` 5 or later: the deck clears its agents and usage, shows its standby page and raises no cues, until a snapshot's `reset`. Sent right after the deck's hello on a session that is not the active deck's, and nothing else is; on a switch away; and in answer to a `use` the cable refuses |
 | `wifi_choose`, `wifi`, `wifi_paired`, `wifi_error` | §9 | The Wi-Fi join, on the cable only |
 
 ### 10.3 From the deck
@@ -373,6 +389,7 @@ does with these lines, and its §6 what a record shows on the glass; the code he
 | `hello` | `version`, and from 4 `id`, `board`, `link`; `body` from any version | What the deck takes (§10.5) and, from 4, which deck it is: `id` its Wi-Fi MAC's last two bytes in hex, `board` (`jc3636k718`), `link` (`usb`, `wifi`, or `mock` inside the firmware) — each 1 to 16 of `a`–`z`, `0`–`9` and `-`, so the line needs no escaping; a name breaking that names nothing, its version still counting. `body`, the bytes of a request's body the deck takes (the BYTE-90 deck 16384), is taken up to 16 KB; absent or not a positive whole number, 2048. Requests already held are cut again to it. The bridge answers it with the snapshot |
 | `decision` | `id`, `allow` | The answer to a request |
 | `answer` | `id`, `part`, `chosen` | The answer to a question's part: bit n for option n, several for a `multi`, 0 to leave the whole call to the terminal (§4) |
+| `use` | — | "Make me the active deck", from version 5: sent by the deck's Connect when a session is up, else as soon as one is (§10.6). Taken from the cable or an authenticated Wi-Fi session only; it never pairs and never reads the Keychain. The bridge answers with its hello — the deck's hello then brings the snapshot — or, while the cable has another deck, `standby` |
 | `wifi_join`, `wifi_pick`, `wifi_status` | §9 | The Wi-Fi join and pairing, taken from the cable only |
 
 ### 10.4 The exchange
@@ -395,6 +412,12 @@ sequenceDiagram
   hello at start answers instead. A deck's hello, at start, after losing the bridge, or asked, brings the snapshot —
   only then, once the deck listens. A boot hello crossing the bridge's can bring two snapshots: the second closes a
   request on view and opens it again, nothing lost.
+- **A session to a deck that is not active ends at `standby`.** The bridge's hello, the deck's hello, then either the
+  snapshot, starting with `reset` — the deck is active — or `standby` and nothing else: no `reset`, agent, usage,
+  request or ack goes first, and no snapshot after (§10.6). A deck told `standby` with a request on its glass closes it
+  on the glass alone; the bridge holds it still. The one record a deck on standby may get after it is an `ack`: an
+  answer it sent before — a resend from just before a switch — is taken, and acknowledged to it, so it stops sending.
+  It is not pinged, and the bridge ends its session at `STANDBY_KEEP_S` alone, never for a ping missed.
 - **The deck takes the bridge for gone after three pings missed** (`kLostMs`, 6 s on both decks): it forgets
   everything and waits for the bridge's hello, saying hello itself.
 - **The deck sends each answer again every second until its `ack`, ten times at most** (`kResendMs`, `kMaxSends` on both
@@ -411,9 +434,14 @@ sequenceDiagram
 | 2 | `question` too | — |
 | 3 | `idle` and `active` too | The Nextion deck |
 | 4 | Names itself in its hello (`id`, `board`, `link`), and the Wi-Fi join and link (§9, §10.6) | The round knob |
+| 5 | `standby` (§10.2), and sends `use` (§10.3): one active deck of several, its TXT `use=<n>` counter (§10.6, §10.7) | The ONX3248G035 deck |
 
 The bridge sets what it sends from the last hello (`Deck.asks_questions`, `Deck.shows_idle`, `Deck.body_bytes`), so
 an older deck never gets a record it would drop while a hook waits on it.
+
+A deck older than version 5 is never sent `standby` (`STANDBY_VERSION`): it is active by the cable or as the startup
+pick, as before, and a session to one that is not active is dropped at its hello; switched away from, its session is
+dropped.
 
 The hello's `body` needs no version: it says its own size, and a deck that sends none gets 2048 B bodies as before.
 
@@ -429,16 +457,41 @@ usage as before.
 | | The cable (`serial_link.py`) | Wi-Fi (`net_link.py`) |
 | --- | --- | --- |
 | `kind` | `usb` | `wifi` |
-| Reached by | The deck's port — the one `/dev/cu.usbmodem*` (the ESP32-S3's USB Serial/JTAG), `/dev/cu.wchusbserial*` (a WCH CH340 USB-serial chip) or `/dev/ttyACM*`, else `--serial` — opened with DTR and RTS held low so the chip does not reset | The last deck paired (§9): `agentdeck-<id>.local` (mDNS, `_agentdeck._tcp`), port 8443 |
+| Reached by | The deck's port — the one `/dev/cu.usbmodem*` (the ESP32-S3's USB Serial/JTAG), `/dev/cu.wchusbserial*` (a WCH CH340 USB-serial chip) or `/dev/ttyACM*`, else `--serial` — opened with DTR and RTS held low so the chip does not reset | Each deck paired (§9), one link each, as the bridge wants it: `agentdeck-<id>.local` (mDNS, `_agentdeck._tcp`), else the address its pairing keeps, port 8443 |
 | Trust | The cable | TLS with the deck's certificate pinned by its SHA-256, no CA trusted; then the deck's `agentdeck-challenge <nonce>` — 32 random bytes in lowercase hex — answered within 5 s (the knob's `kAuthMs`; `AUTH_S` 10 s here) with `agentdeck-answer <HMAC-SHA256 of the nonce under the shared key>`, and its `agentdeck-ok` before any `@deck` line |
 | Grace (`grace_s`) | 0 s: a pulled cable means the developer has gone to the terminal, so what is held goes at once | 15 s (`GRACE_S`): a deck back within it gets what is held again in the snapshot — the link comes back 5–10 s after the deck's Wi-Fi does (the knob's AGENT_DECK §19.4) |
 | Carries | Every record, the Wi-Fi join's and pairing's included | Every record but the Wi-Fi join's and pairing's (§9) |
 
-- **One deck at a time.** The bridge holds one deck's capabilities, from the last hello, and one link, so a deck on
-  both links counts once: the cable wins, and the Wi-Fi link reaches only the deck paired by its `id` (its host
-  `agentdeck-<id>.local`, §9). The bridge does not compare ids across links.
-- **The cable wins**, on both sides: while a deck is on the cable the Wi-Fi link stands down, and while the bridge speaks
-  on the cable the deck talks there; let loose by the cable, the Wi-Fi link waits 2 s (`SETTLE_S`) first (§9).
+- **Several decks, one active.** Records, pings and acks go to the active deck alone (`Bridge.link`); the bridge holds
+  its capabilities, from its last hello, read again from each new active deck's. The others are on standby. Which
+  deck is active (`Bridge.chosen`):
+  1. **The cable wins.** A deck the bridge talks to on the cable is active; a deck on both links counts once, as the
+     cable's hello names it (`cable_has()`) and its Wi-Fi link stands down.
+  2. **Otherwise the deck that last sent `use`.** At start, or with no `use` yet, the most recently used paired deck
+     the browse sees on the network (§10.7), else the most recently used paired deck (`pick()`); a hello on the cable
+     naming a paired deck, and a deck paired on the cable, make it the one too. The link of a deck gone from
+     `paired.json` looks for nothing.
+  3. **No switch on a loss.** The active deck lost keeps its grace and lets go as before, its link looking for it; a
+     deck on standby stays there until its Connect, so the deck in the developer's hand never changes under them.
+  4. **A switch is not a loss.** At a `use`, what is held stays held — it lives in the bridge, not in a deck — the deck
+     chosen gets the bridge's hello and, at its hello, the switch: the snapshot to it, `standby` to the deck switched
+     away from — at once, or at that deck's hello if its session has said none yet. Nothing is let go; a grace running
+     for the deck before is cancelled at the switch. A deck whose session ends after its `use` and before its hello
+     made no switch: the deck chosen before is again, its grace still running (`Bridge.switching`).
+  The check and the switch are made under the bridge's lock, so two sessions opening, or two `use`s, at once leave one
+  deck active and the other told `standby`.
+- **A deck that is not active is told so.** A deck reached while another is active — appearing on the network, booted
+  or back, or the one active as the cable opened — gets `standby` after its hello (§10.4), and its session is dropped
+  30 s after it (`STANDBY_KEEP_S`), or 30 s after it opened if it never says hello: a standby deck keeps no session, to
+  spare its battery — the owner's choice, 2026-11-17. It keeps its standby page through the session's end. A `use` on
+  that session within the 30 s switches at once; after it, its Connect announces itself in its TXT record (§10.7). A
+  deck older than version 5 reached while another is active is dropped at its hello (§10.5).
+- **The cable wins**, on both sides: while a deck is on the cable its Wi-Fi link stands down, and while the bridge
+  speaks on the cable the deck talks there; let loose by the cable, the Wi-Fi link waits 2 s (`SETTLE_S`) first (§9).
+  A `use` over Wi-Fi while the cable has another deck is answered with `standby`.
+- **`GET /health` says which deck is active and which on standby**: `active` (`id`, `link`, `connected`) and `standby`
+  (each deck told `standby` and not active since: `id`, `connected`), beside the attached deck's `deck`, `port`,
+  `agents`, `id`, `board` and `link` that `install.py --status` reads.
 - **macOS's Local Network privacy can refuse the Wi-Fi link outright.** The bridge runs detached, and the permission
   it has is the app's it was started from, carried through each update's restart: from one without it, every connect to
   the LAN fails at once with `No route to host` (errno 65) while the deck answers a ping from Terminal, and mDNS still
@@ -446,3 +499,27 @@ usage as before.
   deck <id> not reached over Wi-Fi: <why>`, with the way out on that error: allow the app in System Settings, Privacy &
   Security, Local Network, or start the bridge from a session that has it.
 - **The hooks stay on `127.0.0.1`.** Nothing on the network reaches the bridge but the deck's session it opened itself.
+
+### 10.7 Finding the decks
+
+The bridge looks for its paired decks on the network so that a deck that boots, or presses Connect with no session up,
+is reached at once (`browse.py`). It is standard library only, so it runs macOS's own `dns-sd` as subprocesses.
+
+- **`dns-sd -B _agentdeck._tcp local.` lists the decks**, each line an instance added or removed on an interface:
+  `21:26:04.422  Add  3  11 local.  _agentdeck._tcp.  agentdeck-<id>` `[MAC]` 2026-11-17. An instance counts only as
+  `agentdeck-<id>` with an `id` in `paired.json`; anything else on the service is passed over. A deck counts as there
+  while any interface lists it.
+- **`dns-sd -L agentdeck-<id> _agentdeck._tcp local.` runs while a paired deck is there**, for its TXT record: the line
+  after `can be reached at`, begun with a space, carries `use=<n>`. A deck with no TXT gets no such line `[MAC]`
+  2026-11-17.
+- **The TXT is a hint, never a switch.** A paired deck appearing makes the bridge reach it: the chosen deck, or with
+  none chosen the pick, to be active; another, to be told `standby` (§10.6). Its `use=<n>` changing from the value first
+  read makes the bridge reach it, for up to 60 s of tries (`VISIT_S`), at most once a `STANDBY_KEEP_S` for each deck,
+  so a bump repeated, or spoofed, wakes no deck over and over: the deck sends `use` on the session, and only that
+  switches. A deck is looked for to be told `standby` only if its last hello was version 5 or later, or never came.
+- **Where there is no `dns-sd`** — not macOS — the browse does not start: the chosen deck's link still looks for it,
+  and the deck active before a switch or before the cable is still told `standby`; a deck that boots meanwhile is told
+  nothing until it is reached.
+- **`dns-sd` ending by itself counts every deck gone**, and the browse runs again 30 s later (`RESTART_S`); a `-L`
+  ending by itself is forgotten, to be started again as a deck is paired (`rescan()`). The bridge stopping — at exit,
+  or at SIGTERM, which shuts its server down — ends every child, and none is started after.

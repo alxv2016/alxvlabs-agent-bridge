@@ -19,6 +19,7 @@ import hmac
 import hashlib
 import json
 import os
+import queue
 import re
 import socket
 import subprocess
@@ -45,9 +46,13 @@ from usage_refresh import AFTER_TURN_S, BUSY_S, MIN_GAP_S, UsageRefresh  # noqa:
 import serial_link  # noqa: E402
 import wifi  # noqa: E402
 import net_link  # noqa: E402
+import browse  # noqa: E402
+from link import decode as decode_line, encode as encode_line  # noqa: E402
 
 # The paired decks' ids in a scratch file: a test never writes the developer's own.
 pairing.IDS_PATH = os.path.join(tempfile.mkdtemp(prefix="bridge-test-"), "paired.json")
+# And a `security` that is not there: a test never reaches the developer's Keychain, even by a hello on the cable.
+pairing.SECURITY = os.path.join(tempfile.mkdtemp(prefix="bridge-test-"), "security")
 
 
 def h(event, sid="s1", cwd="/Users/dev/web-shop", **kw):
@@ -1984,7 +1989,7 @@ class JoinFromTheDeck(unittest.TestCase):
         self.assertNotIn(key, " ".join(argv))  # never in a process's arguments
         data = bytes.fromhex(stdin.split(" -X ")[1].split()[0])
         self.assertEqual(json.loads(data), {"key": key, "fingerprint": "ab" * 32, "host": "agentdeck-3f2a.local",
-                                            "port": 8443})
+                                            "address": "192.168.1.42", "port": 8443})
         self.assertIn("-s alxvlabs-agent-deck -a 3f2a", stdin)
         self.assertEqual(sent[-1], {"type": "wifi_paired"})  # the deck's page leaves its bridge step
         self.assertNotIn(key, err.getvalue())
@@ -2112,7 +2117,7 @@ class OverWifi(unittest.TestCase):
             def reachable(self):
                 return self.paired
 
-            standby = None  # set by the bridge as it attaches
+            cable_has_deck = None  # set by the bridge as it attaches
 
         b = bridge.Bridge(None, io.StringIO(), hold_s=5)
         cable, net = Cable(), Net()
@@ -2137,7 +2142,7 @@ class OverWifi(unittest.TestCase):
     def test_a_wifi_link_opening_while_the_cable_is_open_stands_down(self):
         """The race the board showed: the Wi-Fi link's connect finishing after the cable opened."""
         b, cable, net = self.links()
-        self.assertTrue(net.standby is not None)
+        self.assertTrue(net.cable_has_deck is not None)
         cable.open()
         net.open()
         self.assertIs(b.link, cable)
@@ -2351,6 +2356,732 @@ class OverWifi(unittest.TestCase):
         link = net_link.NetLink(lambda: [], lambda i: None)
         record = {"key": self.KEY, "fingerprint": "00" * 32, "host": "127.0.0.1", "port": 9}
         self.assertIsNone(link.connect("3f2a", record))  # nothing there: not connected, and nothing raised
+
+
+def until(test, seconds=5.0) -> bool:
+    """Whether `test()` came true within `seconds`, looked at every 20 ms."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if test():
+            return True
+        time.sleep(0.02)
+    return bool(test())
+
+
+class StandInDeck:
+    """A deck serving TLS on 127.0.0.1 as the knob does: its challenge, its ok and its hello, then `@deck` lines both
+    ways, the bridge's hello answered with its own. Every record each session gets is kept, with when it came."""
+
+    def __init__(self, context, deck_id, key, version=5):
+        self.context, self.deck_id, self.key, self.version = context, deck_id, key, version
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(4)
+        self.port = self.listener.getsockname()[1]
+        self.sessions: list[dict] = []
+        self.closing = False
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def hello(self):
+        return {"type": "hello", "version": self.version, "id": self.deck_id, "board": "jc3636k718", "link": "wifi"}
+
+    def accept(self):
+        while True:
+            try:
+                conn, _ = self.listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=self.serve, args=(conn,), daemon=True).start()
+
+    def serve(self, conn):
+        try:
+            tls = self.context.wrap_socket(conn, server_side=True)
+        except (OSError, ssl.SSLError):
+            conn.close()
+            return
+        session = {"got": [], "at": [], "out": queue.Queue(), "ended": threading.Event()}
+        try:
+            nonce = os.urandom(32)
+            tls.sendall(b"agentdeck-challenge " + nonce.hex().encode() + b"\n")
+            buf = b""
+            while b"\n" not in buf:
+                chunk = tls.recv(256)
+                if not chunk:
+                    return
+                buf += chunk
+            line, buf = buf.split(b"\n", 1)
+            want = hmac.new(bytes.fromhex(self.key), nonce, hashlib.sha256).hexdigest().encode()
+            if line.strip() != b"agentdeck-answer " + want:
+                return
+            self.sessions.append(session)
+            tls.sendall(b"agentdeck-ok\n" + encode_line(self.hello()))
+            tls.settimeout(0.02)
+            while not self.closing:
+                try:
+                    chunk = tls.recv(16384)
+                    if not chunk:
+                        break
+                    buf += chunk
+                except (socket.timeout, ssl.SSLWantReadError):
+                    pass
+                while b"\n" in buf:
+                    raw, buf = buf.split(b"\n", 1)
+                    r = decode_line(raw)
+                    if r is not None:
+                        session["got"].append(r)
+                        session["at"].append(time.monotonic())
+                        if r.get("type") == "hello":
+                            session["out"].put(self.hello())  # as a deck answers the bridge's hello
+                while not session["out"].empty():
+                    tls.sendall(encode_line(session["out"].get()))
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            session["ended"].set()
+            try:
+                tls.close()
+            except OSError:
+                pass
+
+    def send(self, record):
+        self.sessions[-1]["out"].put(record)
+
+    def types(self, i=-1):
+        return [r["type"] for r in self.sessions[i]["got"]] if self.sessions else []
+
+    def close(self):
+        self.closing = True
+        self.listener.close()
+
+
+class NetFake:
+    """A Wi-Fi link to one paired deck, as the bridge sees it: what it is sent and what the bridge asks of it."""
+    kind, grace_s = "wifi", 0.3
+    cable_has_deck = wanted = None  # set by the bridge as it attaches
+    path = "127.0.0.1:8443"
+
+    def __init__(self, deck_id, version=5):
+        self.deck_id, self.says = deck_id, version
+        self.sent, self.paused, self.calls = [], [], []
+        self.connected, self.version, self.told = False, 0, False
+
+    def send(self, r):
+        self.sent.append(r)
+        return True
+
+    def pause(self, p):
+        self.paused.append(p)
+
+    def reachable(self):
+        return True
+
+    def poke(self):
+        self.calls.append("poke")
+
+    def keep_for(self, seconds=None):
+        self.calls.append("keep")
+
+    def stand_by(self, again=False):
+        self.calls.append("stand_by")
+        if again or not self.told:  # once until it is active again, as NetLink does
+            self.told = True
+            self.sent.append({"type": "standby"})
+
+    def activate(self):
+        self.calls.append("activate")
+        self.told = False
+
+    def drop(self):
+        self.calls.append("drop")
+
+    def open(self):
+        self.connected = True
+        self.on_open()
+
+    def hello(self):
+        self.on_record({"type": "hello", "version": self.says, "id": self.deck_id, "board": "jc3636k718",
+                        "link": "wifi"})
+
+    def lose(self):
+        self.connected = False
+        self.on_lost()
+
+
+class CableFake(NetFake):
+    kind, grace_s = "usb", 0.0
+    path = "/dev/cu.wchusbserial10"
+
+    def __init__(self):
+        super().__init__(None)
+
+    def hello(self, deck_id="aaaa", version=5):
+        self.on_record({"type": "hello", "version": version, "id": deck_id, "board": "onx3248g035", "link": "usb"})
+
+
+class SeveralDecks(unittest.TestCase):
+    """Several paired decks, one active and the others on standby (DESIGN.md §10.6, §10.7): protocol version 5's
+    `standby` and `use`, the cable winning, the browse's TXT hint, and the pairing's address."""
+
+    KEY = "cd" * 32
+
+    @classmethod
+    def setUpClass(cls):
+        cls.context = cls.fingerprint = None
+        if shutil.which("openssl") is None:
+            return
+        folder = tempfile.mkdtemp(prefix="bridge-tls-")
+        cert, key = os.path.join(folder, "c.pem"), os.path.join(folder, "k.pem")
+        made = subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                               "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=agentdeck"],
+                              capture_output=True)
+        if made.returncode != 0:
+            return
+        cls.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        cls.context.load_cert_chain(cert, key)
+        with open(cert) as f:
+            cls.fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(f.read())).hexdigest()
+
+    def setUp(self):
+        try:
+            with open(pairing.IDS_PATH) as f:
+                saved = f.read()
+        except OSError:
+            saved = None
+        consts = (net_link.STANDBY_KEEP_S, net_link.RETRY_S, net_link.SETTLE_S)
+
+        def restore():
+            net_link.STANDBY_KEEP_S, net_link.RETRY_S, net_link.SETTLE_S = consts
+            if saved is None:
+                with contextlib.suppress(OSError):
+                    os.remove(pairing.IDS_PATH)
+            else:
+                with open(pairing.IDS_PATH, "w") as f:
+                    f.write(saved)
+
+        self.addCleanup(restore)
+        net_link.RETRY_S, net_link.SETTLE_S = 0.05, 0.0
+        err = contextlib.redirect_stderr(io.StringIO())
+        self.err = err.__enter__()
+        self.addCleanup(err.__exit__, None, None, None)
+
+    @staticmethod
+    def set_paired(*ids):
+        os.makedirs(os.path.dirname(pairing.IDS_PATH), exist_ok=True)
+        with open(pairing.IDS_PATH, "w") as f:
+            json.dump(list(ids), f)
+
+    def decks(self, *ids, version=5):
+        if self.context is None:
+            self.skipTest("no openssl to make a throwaway certificate")
+        decks = {i: StandInDeck(self.context, i, self.KEY, version) for i in ids}
+        for d in decks.values():
+            self.addCleanup(d.close)
+        return decks
+
+    def wifi_bridge(self, decks):
+        """A bridge with a real link over Wi-Fi to each stand-in deck, as `main` makes them."""
+        b = bridge.Bridge(None, io.StringIO(), hold_s=5)
+        records = {i: {"key": self.KEY, "fingerprint": self.fingerprint, "host": "127.0.0.1", "port": d.port}
+                   for i, d in decks.items()}
+        made = {}
+
+        def factory(deck_id):
+            made[deck_id] = net_link.NetLink(pairing.paired, records.get, deck_id=deck_id)
+            return made[deck_id]
+
+        def stop():
+            for link in made.values():
+                link.stopping = True
+                link.pause(True)
+
+        self.addCleanup(stop)
+        b.net_factory = factory
+        b.ensure_links()
+        return b, made
+
+    def fakes(self, *ids, versions=None):
+        b = bridge.Bridge(None, io.StringIO(), hold_s=5)
+        b.pairing_run = lambda *a, **k: self.fail("the Keychain reached")
+        cable = CableFake()
+        nets = {i: NetFake(i, (versions or {}).get(i, 5)) for i in ids}
+        b.attach(cable)
+        for n in nets.values():
+            b.attach(n)
+        return b, cable, nets
+
+    # Over real sessions ---------------------------------------------------------------------------------------------
+
+    def test_two_decks_one_active_the_other_told_standby_and_dropped(self):
+        net_link.STANDBY_KEEP_S = 0.5
+        self.set_paired("bbbb", "aaaa")
+        decks = self.decks("aaaa", "bbbb")
+        b, links = self.wifi_bridge(decks)
+        self.assertTrue(until(lambda: "reset" in decks["aaaa"].types()))  # the most recently used: the startup pick
+        self.assertEqual(b.chosen, "aaaa")
+        self.assertEqual(decks["bbbb"].sessions, [])  # nothing yet asks for the other
+        b.take("hook", h("SessionStart"))
+        t, result = Hold().held(b)
+        self.assertTrue(until(lambda: "request" in decks["aaaa"].types()))
+        b.deck_seen("bbbb")  # the browse finds the other deck: booted while this one is active
+        self.assertTrue(until(lambda: decks["bbbb"].sessions and decks["bbbb"].sessions[0]["ended"].is_set()))
+        first = decks["bbbb"].sessions[0]
+        # The bridge's hello, the deck's hello, then `standby` and nothing else: no reset, agent, usage or request.
+        self.assertEqual([r["type"] for r in first["got"]], ["hello", "standby"])
+        kept = time.monotonic() - first["at"][1]
+        self.assertGreaterEqual(kept, 0.4)  # kept STANDBY_KEEP_S after its standby, then dropped
+        self.assertNotIn("standby", decks["aaaa"].types())
+        self.assertIs(b.link, links["aaaa"])
+        health = b.health()
+        self.assertEqual((health["deck"], health["id"], health["link"]), (True, "aaaa", "wifi"))
+        self.assertEqual(health["active"]["id"], "aaaa")
+        self.assertEqual(health["standby"], [{"id": "bbbb", "connected": False}])
+        self.assertTrue(t.is_alive())
+        b.decide(1, True)
+        t.join(2)
+        self.assertEqual(result["answer"], "allow")
+
+    def test_use_from_the_standby_deck_switches_and_lets_nothing_held_go(self):
+        net_link.STANDBY_KEEP_S = 5.0
+        self.set_paired("bbbb", "aaaa")
+        decks = self.decks("aaaa", "bbbb")
+        b, links = self.wifi_bridge(decks)
+        self.assertTrue(until(lambda: "reset" in decks["aaaa"].types()))
+        t, result = Hold().held(b)
+        self.assertTrue(until(lambda: "request" in decks["aaaa"].types()))
+        b.deck_seen("bbbb")
+        self.assertTrue(until(lambda: "standby" in decks["bbbb"].types()))
+        decks["bbbb"].send({"type": "use"})  # its Connect, the session up
+        self.assertTrue(until(lambda: "request" in decks["bbbb"].types()))
+        got = decks["bbbb"].types()
+        self.assertEqual(got[:4], ["hello", "standby", "hello", "reset"])  # hello, then the snapshot with what is held
+        self.assertTrue(until(lambda: "standby" in decks["aaaa"].types()))  # the deck switched away from is told
+        self.assertIs(b.link, links["bbbb"])
+        self.assertEqual(b.chosen, "bbbb")
+        self.assertEqual(pairing.paired(), ["aaaa", "bbbb"])  # used last
+        self.assertTrue(t.is_alive())  # a switch is not a loss
+        decks["bbbb"].send({"type": "decision", "id": 1, "allow": True})
+        t.join(2)
+        self.assertEqual(result["answer"], "allow")
+        self.assertTrue(until(lambda: {"type": "ack", "id": 1} in decks["bbbb"].sessions[-1]["got"]))
+        for d in decks.values():
+            self.assertNotIn({"type": "close", "id": 1, "reason": "timed_out"}, d.sessions[-1]["got"])
+
+    def test_the_address_when_the_name_does_not_resolve(self):
+        decks = self.decks("beef")
+        record = {"key": self.KEY, "fingerprint": self.fingerprint, "host": "agentdeck-beef.local",
+                  "address": "127.0.0.1", "port": decks["beef"].port}
+        self.assertTrue(pairing.valid(record))
+        self.assertFalse(pairing.valid({**record, "address": "agentdeck-beef.local"}))
+        real = net_link.socket.create_connection
+
+        def resolving(address, *a, **k):
+            if address[0] != "127.0.0.1":
+                raise socket.gaierror(8, "nodename nor servname provided, or not known")
+            return real(address, *a, **k)
+
+        net_link.socket.create_connection = resolving
+        try:
+            link = net_link.NetLink(lambda: ["beef"], lambda i: record, deck_id="beef")
+            session = link.connect("beef", record)
+            self.assertIsNotNone(session)
+            session[0].close()
+            self.assertEqual(link.path, f"127.0.0.1:{decks['beef'].port}")
+            no_address = {k: v for k, v in record.items() if k != "address"}
+            self.assertIsNone(link.connect("beef", no_address))
+            self.assertIn("gaierror", link.miss[0])
+        finally:
+            net_link.socket.create_connection = real
+
+    # The rules, on fake links ---------------------------------------------------------------------------------------
+
+    def test_a_non_active_decks_first_record_after_its_hello_is_standby(self):
+        self.set_paired("bbbb", "aaaa")
+        b, _, nets = self.fakes("aaaa", "bbbb")
+        nets["aaaa"].open()
+        nets["aaaa"].hello()
+        b.take("hook", h("SessionStart"))
+        Hold().held(b)
+        nets["bbbb"].open()
+        self.assertEqual(nets["bbbb"].sent, [{"type": "hello"}])
+        b.take("hook", h("PreToolUse", tool_name="Bash"))  # records made meanwhile go to the active deck alone
+        b.tick()
+        b.ping()
+        nets["bbbb"].hello()
+        nets["bbbb"].hello()  # answering the bridge's hello too: told once
+        b.take("hook", h("PostToolUse", tool_name="Bash"))
+        self.assertEqual(nets["bbbb"].sent, [{"type": "hello"}, {"type": "standby"}])
+        self.assertIn("request", [r["type"] for r in nets["aaaa"].sent])
+        b.decide(1, False)
+
+    def test_the_cable_wins_over_use(self):
+        self.set_paired("aaaa", "bbbb")
+        b, cable, nets = self.fakes("aaaa", "bbbb")
+        cable.open()
+        cable.hello("aaaa")
+        self.assertEqual(b.chosen, "aaaa")
+        self.assertEqual(nets["aaaa"].paused, [True])         # the cable has it: its Wi-Fi link stays down
+        self.assertEqual(nets["bbbb"].paused, [True, False])  # the other is let loose, to be told standby
+        nets["bbbb"].open()
+        nets["bbbb"].hello()
+        self.assertEqual(nets["bbbb"].sent, [{"type": "hello"}, {"type": "standby"}])
+        nets["bbbb"].on_record({"type": "use"})
+        self.assertIs(b.link, cable)
+        self.assertEqual(b.chosen, "aaaa")
+        self.assertEqual(nets["bbbb"].calls.count("stand_by"), 2)  # refused: told standby again
+        self.assertNotIn("reset", [r["type"] for r in nets["bbbb"].sent])
+        self.assertEqual(pairing.paired(), ["bbbb", "aaaa"])
+        self.assertIn("the cable has one", self.err.getvalue())
+
+    def test_a_cable_hello_moves_its_deck_last(self):
+        self.set_paired("aaaa", "bbbb")
+        b, cable, _ = self.fakes("aaaa", "bbbb")
+        cable.open()
+        cable.hello("aaaa")  # paired already: moved last, the Keychain not read
+        self.assertEqual(pairing.paired(), ["bbbb", "aaaa"])
+        cable.hello("bbbb")
+        self.assertEqual(pairing.paired(), ["aaaa", "bbbb"])
+        self.assertEqual(b.chosen, "bbbb")
+
+    def test_a_version_4_deck_is_never_sent_standby(self):
+        self.set_paired("cccc", "bbbb", "aaaa")
+        b, _, nets = self.fakes("aaaa", "bbbb", "cccc", versions={"aaaa": 4, "bbbb": 4})
+        nets["aaaa"].open()
+        nets["aaaa"].hello()  # the startup pick: a version-4 deck may be active, as before
+        self.assertIs(b.link, nets["aaaa"])
+        nets["bbbb"].open()
+        nets["bbbb"].hello()  # another version-4 deck reached while one is active: dropped, never told
+        self.assertIn("drop", nets["bbbb"].calls)
+        nets["cccc"].open()
+        nets["cccc"].hello()
+        nets["cccc"].on_record({"type": "use"})
+        nets["cccc"].hello()  # its answer to the bridge's hello: the switch
+        self.assertIs(b.link, nets["cccc"])
+        self.assertIn("drop", nets["aaaa"].calls)  # switched away from, and dropped
+        for i in ("aaaa", "bbbb"):
+            self.assertNotIn("stand_by", nets[i].calls)
+            self.assertNotIn({"type": "standby"}, nets[i].sent)
+        b.deck_seen("bbbb")  # back on the network: not looked for to be told what it cannot take
+        self.assertNotIn("bbbb", b.visits)
+
+    def test_a_switch_in_a_grace_lets_nothing_go(self):
+        self.set_paired("bbbb", "aaaa")
+        b, _, nets = self.fakes("aaaa", "bbbb")
+        nets["aaaa"].open()
+        nets["aaaa"].hello()
+        t, result = Hold().held(b)
+        nets["aaaa"].lose()  # its grace runs: 0.3 s
+        nets["bbbb"].open()
+        nets["bbbb"].hello()
+        self.assertEqual(nets["bbbb"].sent[-1], {"type": "standby"})  # the lost deck stays chosen until a use
+        nets["bbbb"].on_record({"type": "use"})
+        nets["bbbb"].hello()
+        self.assertIn("request", [r["type"] for r in nets["bbbb"].sent])
+        t.join(0.5)
+        self.assertTrue(t.is_alive())  # past the grace: the switch let nothing go
+        nets["bbbb"].on_record({"type": "decision", "id": 1, "allow": True})
+        t.join(2)
+        self.assertEqual(result["answer"], "allow")
+        self.assertEqual(nets["bbbb"].sent[-1], {"type": "ack", "id": 1})
+
+    def test_use_cannot_pair_or_reach_the_keychain(self):
+        self.set_paired("aaaa")
+        b, cable, nets = self.fakes("aaaa", "cccc")
+        load = pairing.load
+        pairing.load = lambda *a, **k: self.fail("the Keychain read")
+        try:
+            nets["cccc"].on_record({"type": "use"})  # no session: nothing
+            self.assertIsNone(b.chosen)
+            nets["cccc"].connected = True
+            nets["cccc"].on_record({"type": "use"})
+            nets["cccc"].hello()  # over Wi-Fi: its names never send the bridge to the Keychain
+            b.pair_key = "ef" * 32
+            nets["cccc"].on_record({"type": "wifi_status", "id": "cccc", "host": "agentdeck-cccc.local",
+                                    "address": "192.168.1.43", "port": 8443, "fingerprint": "ab" * 32})
+        finally:
+            pairing.load = load
+        self.assertEqual(pairing.paired(), ["aaaa"])  # not paired, not added
+        self.assertNotIn({"type": "wifi_paired"}, nets["cccc"].sent)
+
+    # The browse's hint ----------------------------------------------------------------------------------------------
+
+    def test_the_browse_reads_paired_decks_and_their_use_counter(self):
+        release = threading.Event()
+        started = []
+
+        class Proc:
+            def __init__(self, argv, **kw):
+                started.append(argv)
+                self.ended = threading.Event()
+                if "-B" in argv:
+                    self.stdout = self.lines([
+                        "Browsing for _agentdeck._tcp.local.\n", "DATE: ---Tue 17 Nov 2026---\n",
+                        "21:26:04.422  ...STARTING...\n",
+                        "Timestamp     A/R    Flags  if Domain               Service Type         Instance Name\n",
+                        "21:26:04.422  Add        3  11 local.               _agentdeck._tcp.     agentdeck-beef\n",
+                        "21:26:04.422  Add        3   4 local.               _agentdeck._tcp.     agentdeck-beef\n",
+                        "21:26:04.422  Add        2  11 local.               _agentdeck._tcp.     agentdeck-dead\n",
+                        "21:26:04.422  Add        2  11 local.               _agentdeck._tcp.     Office printer\n"],
+                        wait=release)
+                else:
+                    reached = ("21:26:21.552  agentdeck-beef._agentdeck._tcp.local. can be reached at "
+                               "agentdeck-beef.local.:8443 (interface 11)\n")
+                    self.stdout = self.lines(["Lookup agentdeck-beef._agentdeck._tcp.local.\n", reached, " use=1\n",
+                                              reached, " use=2 id=beef\n"], wait=self.ended)
+
+            def lines(self, lines, wait):
+                yield from lines
+                wait.wait(5)
+
+            def terminate(self):
+                self.ended.set()
+
+            def wait(self):
+                return 0
+
+        heard = []
+        seen = browse.Browse(lambda: ["beef"], on_seen=lambda i: heard.append(("seen", i)),
+                             on_gone=lambda i: heard.append(("gone", i)),
+                             on_use=lambda i, n: heard.append(("use", i, n)), popen=Proc)
+        self.assertTrue(seen.start())
+        try:
+            self.assertTrue(until(lambda: len(heard) >= 3))
+            self.assertEqual(heard, [("seen", "beef"), ("use", "beef", 1), ("use", "beef", 2)])
+            self.assertEqual(started[1], [browse.DNS_SD, "-L", "agentdeck-beef", "_agentdeck._tcp", "local."])
+            self.assertEqual(len(started), 2)  # the unpaired deck and the printer are never resolved
+            release.set()  # dns-sd ends: every deck it saw is gone
+            self.assertTrue(until(lambda: ("gone", "beef") in heard))
+        finally:
+            seen.stop()
+
+    def test_a_use_counter_that_moves_reaches_the_deck(self):
+        self.set_paired("bbbb", "aaaa")
+        b, _, nets = self.fakes("aaaa", "bbbb")
+        nets["aaaa"].open()
+        nets["aaaa"].hello()
+        b.deck_used("bbbb", 3)  # first seen: a baseline, not a press
+        b.deck_used("bbbb", 3)
+        self.assertNotIn("poke", nets["bbbb"].calls)
+        self.assertFalse(b.wanted(nets["bbbb"]))
+        b.deck_used("bbbb", 4)  # its Connect, with no session up
+        self.assertIn("poke", nets["bbbb"].calls)
+        self.assertTrue(b.wanted(nets["bbbb"]))
+        self.assertIs(b.link, nets["aaaa"])  # a hint only: the use on its session switches
+        self.assertIn("asks to be the active deck", self.err.getvalue())
+
+    def test_a_deck_appearing_with_none_active_is_the_pick(self):
+        self.set_paired("aaaa", "bbbb")
+        b, _, nets = self.fakes("aaaa", "bbbb")
+        self.assertTrue(b.wanted(nets["bbbb"]))  # nothing seen: the most recently used
+        b.deck_seen("aaaa")  # only the older one is there
+        self.assertIn("poke", nets["aaaa"].calls)
+        self.assertTrue(b.wanted(nets["aaaa"]))
+        self.assertFalse(b.wanted(nets["bbbb"]))
+        nets["aaaa"].open()
+        self.assertEqual(b.chosen, "aaaa")
+        b.deck_seen("bbbb")  # one active now: the other is reached to be told
+        self.assertTrue(b.wanted(nets["bbbb"]))
+        nets["bbbb"].open()
+        self.assertEqual(nets["bbbb"].calls[-1], "keep")
+        self.assertIs(b.link, nets["aaaa"])
+
+    # The review's cases --------------------------------------------------------------------------------------------
+
+    def test_a_use_whose_deck_goes_before_its_hello_keeps_the_deck_before(self):
+        self.set_paired("bbbb", "aaaa")
+        b, _, nets = self.fakes("aaaa", "bbbb")
+        nets["aaaa"].open()
+        nets["aaaa"].hello()
+        t, result = Hold().held(b)
+        nets["aaaa"].lose()  # its grace runs: 0.3 s
+        nets["bbbb"].open()
+        nets["bbbb"].hello()
+        nets["bbbb"].on_record({"type": "use"})
+        self.assertEqual(b.chosen, "bbbb")
+        nets["bbbb"].lose()  # gone before its hello: no switch was made
+        self.assertEqual(b.chosen, "aaaa")
+        self.assertTrue(b.wanted(nets["aaaa"]))
+        self.assertFalse(b.wanted(nets["bbbb"]))
+        self.assertIn("poke", nets["aaaa"].calls)
+        t.join(2)
+        self.assertFalse(t.is_alive())  # let go at the grace, not held to the hold's end
+        self.assertIsNone(result["answer"])
+
+    def test_the_wifi_record_never_reaches_a_wifi_link(self):
+        self.set_paired("aaaa")
+        b, cable, nets = self.fakes("aaaa")
+        b.pairing_run = lambda argv, **k: subprocess.CompletedProcess(argv, 44, "", "")
+        gate = threading.Event()
+        b.mac = wifi.Mac(FakeMacOS(gate=gate))
+        cable.open()
+        cable.hello("cccc")  # a deck not paired, on the cable
+        cable.on_record(scan(("Studio", -48, True)))  # the admin prompt up
+        cable.lose()  # unplugged meanwhile
+        nets["aaaa"].open()
+        nets["aaaa"].hello()  # the paired deck back over Wi-Fi: the bridge's link
+        self.assertIs(b.link, nets["aaaa"])
+        gate.set()
+        b.wifi_thread.join(5)
+        self.assertNotIn("wifi", [r["type"] for r in nets["aaaa"].sent])
+        self.assertNotIn("wifi", [r["type"] for r in cable.sent])
+        self.assertIn("left the cable: its wifi record dropped", self.err.getvalue())
+        self.assertNotIn("test-pass", self.err.getvalue())
+
+    def test_a_deck_paired_on_the_cable_is_the_one_reached_after(self):
+        self.set_paired("aaaa")
+        b, cable, nets = self.fakes("aaaa", "cccc")
+        b.pairing_run = lambda argv, **k: subprocess.CompletedProcess(argv, 0 if argv[1:] == ["-i"] else 44, "", "")
+        cable.open()
+        cable.hello("cccc")
+        b.pair_key = "ef" * 32  # sent with its network
+        cable.on_record({"type": "wifi_status", "id": "cccc", "host": "agentdeck-cccc.local",
+                         "address": "192.168.1.43", "port": 8443, "fingerprint": "ab" * 32})
+        self.assertEqual(pairing.paired(), ["aaaa", "cccc"])
+        self.assertEqual(b.chosen, "cccc")
+        cable.lose()  # unplugged to leave the desk
+        self.assertTrue(b.wanted(nets["cccc"]))
+        self.assertFalse(b.wanted(nets["aaaa"]))
+
+    def test_two_switches_at_once_leave_one_deck_active(self):
+        self.set_paired("cccc", "bbbb", "aaaa")
+        for _ in range(30):
+            b, _, nets = self.fakes("aaaa", "bbbb", "cccc")
+            nets["aaaa"].open()
+            nets["aaaa"].hello()
+            for i in ("bbbb", "cccc"):
+                nets[i].open()
+                nets[i].hello()
+            go = threading.Barrier(2)
+
+            def switch(net):
+                go.wait()
+                net.on_record({"type": "use"})
+                net.hello()
+
+            threads = [threading.Thread(target=switch, args=(nets[i],)) for i in ("bbbb", "cccc")]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(5)
+            self.assertIn(b.link, (nets["bbbb"], nets["cccc"]))
+            self.assertEqual(b.chosen, b.link.deck_id)
+            for i in ("aaaa", "bbbb", "cccc"):
+                last = [r["type"] for r in nets[i].sent if r["type"] in ("reset", "standby")][-1]
+                self.assertEqual(last, "reset" if nets[i] is b.link else "standby", i)
+
+    def test_the_paired_ids_are_replaced_whole(self):
+        self.set_paired("aaaa", "bbbb")
+        empty, done = [], threading.Event()
+
+        def write():
+            for n in range(300):
+                pairing.remember("aaaa" if n % 2 else "bbbb")
+            done.set()
+
+        threading.Thread(target=write).start()
+        while not done.is_set():
+            if not pairing.paired():
+                empty.append(True)
+        self.assertEqual(empty, [])  # never a half-written file read as none
+        folder = os.path.dirname(pairing.IDS_PATH)
+        self.assertEqual([f for f in os.listdir(folder) if f.startswith(".paired-")], [])
+
+    def test_two_remembers_at_once_lose_neither_id(self):
+        self.set_paired("aaaa")
+        start = threading.Barrier(2)
+
+        def move(deck_id):
+            start.wait()
+            for _ in range(200):
+                pairing.remember(deck_id)
+
+        threads = [threading.Thread(target=move, args=(d,)) for d in ("bbbb", "cccc")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sorted(pairing.paired()), ["aaaa", "bbbb", "cccc"])
+
+    def test_a_keychain_read_that_found_nothing_is_tried_again(self):
+        record = {"key": "00" * 32, "fingerprint": "ab" * 32, "host": "agentdeck-aaaa.local", "port": 8443}
+        reads = []
+
+        def load(deck_id):
+            reads.append(deck_id)
+            return None if len(reads) == 1 else record  # the Keychain still locked at the first try
+
+        link = net_link.NetLink(lambda: ["aaaa"], load, deck_id="aaaa")
+        self.assertIsNone(link.pairing("aaaa"))
+        self.assertEqual(link.pairing("aaaa"), record)
+        self.assertEqual(link.pairing("aaaa"), record)
+        self.assertEqual(reads, ["aaaa", "aaaa"])  # read again after nothing, then kept
+
+    def test_use_bumps_read_the_keychain_once_and_reach_the_deck_once_a_keep(self):
+        net_link.RETRY_S, net_link.STANDBY_KEEP_S = 0.02, 30.0
+        visit_s = bridge.VISIT_S
+        bridge.VISIT_S = 0.5
+        self.addCleanup(setattr, bridge, "VISIT_S", visit_s)
+        self.set_paired("aaaa", "bbbb")
+        with socket.socket() as sock:  # a port bound and closed again: the deck not there
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        loads = []
+
+        def load(deck_id):
+            loads.append(deck_id)
+            return {"key": self.KEY, "fingerprint": "00" * 32, "host": "127.0.0.1", "port": port}
+
+        b = bridge.Bridge(None, io.StringIO(), hold_s=5)
+        active = NetFake("aaaa")
+        b.attach(active)
+        made = []
+        b.net_factory = lambda deck_id: made.append(net_link.NetLink(pairing.paired, load, deck_id=deck_id)) or made[-1]
+        b.ensure_links()
+        self.addCleanup(lambda: [setattr(m, "stopping", True) or m.pause(True) for m in made])
+        active.open()
+        active.hello()
+        b.deck_used("bbbb", 1)
+        for n in range(2, 7):  # a bump spoofed over and over
+            b.deck_used("bbbb", n)
+            time.sleep(0.05)
+        time.sleep(0.3)
+        self.assertEqual(loads, ["bbbb"])  # many tries, one read
+        self.assertEqual(self.err.getvalue().count("asks to be the active deck"), 1)
+
+    def test_stopping_the_browse_ends_every_child(self):
+        procs = []
+
+        class Proc:
+            def __init__(self, argv, **kw):
+                self.argv, self.ended = argv, threading.Event()
+                procs.append(self)
+                lines = ["21:26:04.422  Add        3  11 local.               _agentdeck._tcp.     agentdeck-beef\n",
+                         "21:26:04.422  Add        3  11 local.               _agentdeck._tcp.     agentdeck-cafe\n"]
+                self.stdout = self.lines(lines if "-B" in argv else [])
+
+            def lines(self, lines):
+                yield from lines
+                self.ended.wait(5)
+
+            def terminate(self):
+                self.ended.set()
+
+            def wait(self):
+                return 0
+
+        seen = browse.Browse(lambda: ["beef", "cafe"], lambda i: None, lambda i: None, lambda i, n: None, popen=Proc)
+        seen.start()
+        self.assertTrue(until(lambda: len(procs) == 3))  # the browse, and a resolve for each paired deck
+        seen.stop()
+        self.assertTrue(all(p.ended.is_set() for p in procs))
+        seen.seen("beef")  # a late Add: no child after stop
+        self.assertEqual(len(procs), 3)
+
+    def test_the_link_of_a_deck_no_longer_paired_idles(self):
+        self.set_paired("aaaa")
+        b, _, nets = self.fakes("aaaa", "zzzz")
+        b.visits["zzzz"] = time.monotonic() + 60
+        self.assertFalse(b.wanted(nets["zzzz"]))
+        self.assertTrue(b.wanted(nets["aaaa"]))
 
 
 if __name__ == "__main__":
