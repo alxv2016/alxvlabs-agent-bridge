@@ -342,11 +342,12 @@ does with these lines, and its §6 what a record shows on the glass; the code he
   question goes one part at a time (§4).
 - **The prefix may sit anywhere in a line.** On the cable the board's console log shares the stream, and a log line
   split by a write can carry a frame at its end; what is not a frame is the board's log (`serial_link.py`).
-- **A line is at most what the deck reads** — its `kMaxLine`: 8 KB on the Nextion deck and the round knob, 40 KB on
-  the BYTE-90 deck. A request's body is cut to the size the deck's hello names (`body`, §10.3; 2048 B when it names
-  none, at most `MAX_BODY_BYTES` 16 KB), so the line stays inside it: escaping at most doubles a body's bytes — a
-  quote, a backslash or a newline goes as two, `•` (three bytes) as `\u2022` (six) — and a 16 KB body escaped whole
-  is about 33 KB. The bridge reads a deck's line to 41 KB (`net_link.MAX_LINE`).
+- **A line is at most what the deck reads** — its `kMaxLine`: 50 KB on the Nextion deck, 8 KB on the round knob,
+  40 KB on the BYTE-90 deck. A request's body is cut to the size the deck's hello names (`body`, §10.3; 2048 B when it
+  names none, at most `MAX_BODY_BYTES` 16 KB), so the line stays inside it: escaping can triple a body's bytes — a
+  quote, a backslash or a newline goes as two, `•` (three bytes) as `\u2022` (six), `°` (two bytes) as `\u00b0` (six)
+  — so a 16 KB body escaped whole is at most about 48 KB, and a deck that names a body reads three times it and a
+  little more. The bridge reads a deck's line to 41 KB (`net_link.MAX_LINE`).
 - **Text is what the glass draws** — ASCII, `°` and `•`, every other character `?` (`to_glass()`, §4).
 
 ### 10.2 From the bridge
