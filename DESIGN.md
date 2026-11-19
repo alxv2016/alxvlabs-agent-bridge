@@ -74,8 +74,8 @@ flowchart LR
 | `test_bridge.py`, `fixtures/` | Every `<name>.inputs.jsonl` replayed into its `<name>.records.jsonl`, the rules one by one, the installer, `hook.py` through a running bridge, the plugin's state and its manifests |
 | `wifi.py` | What the deck's Connect asks macOS (§9): the Wi-Fi device (`networksetup -listallhardwareports`), the networks the Mac has saved on it (`networksetup -listpreferredwirelessnetworks`), the deck's scan crossed with them, and one network's password (`security find-generic-password`), each command run as an argument list with its absolute path, never through a shell |
 | `pairing.py` | Each deck's pairing for the link over Wi-Fi (§9): a login-Keychain item per deck — service `alxvlabs-agent-deck`, account the deck's `id` — holding the shared key the bridge made for it, its host, port, address and the SHA-256 of its certificate; written through `security -i` on stdin with its data as hex, so the key is never in a process's arguments, and read back with `find-generic-password -w`, the item being the bridge's own, so with no prompt; the paired decks' ids, nothing secret, in `~/Library/Application Support/alxvlabs-agent-deck/paired.json`, the one used most recently last (`remember()`, on a deck's `use` and on its hello on the cable), written beside it and moved over it (`os.replace`) so a reader never sees half of it, so the bridge knows whom to look for with no deck on the cable — a deck saying hello on the cable whose pairing the Keychain already holds is added |
-| `net_link.py` | The link over Wi-Fi to one paired deck (`deck_id`), a `Link` with a grace of 15 s (`GRACE_S`), one for each deck paired: the deck found by its host — its address when the name does not resolve — TLS with its certificate's SHA-256 compared with the one pinned (no CA trusted), the deck's challenge answered with the HMAC-SHA256 of its nonce under the shared key, then the `@deck` lines read and written on one thread, as an SSL socket is no place for two. It reads its deck's pairing once — again only after the deck served another certificate or refused the answer, or a new pairing (`forget()`) — and looks for its deck only while the bridge wants it (`wanted`), and a deck wanted but not there, or a session lost, is tried again every 5 s (`RETRY_S`). It stands down while the cable has its deck (`cable_has_deck`): the cable wins; let loose by the cable going, it waits 2 s (`SETTLE_S`) first, as a cable plugged in can open, close and open again within about 100 ms. A deck not active is sent `standby` (`stand_by()`) and its session dropped 30 s on (`STANDBY_KEEP_S`, §10.6). Its log says why each session ended |
-| `browse.py` | The paired decks on the network (§10.7): `/usr/bin/dns-sd -B _agentdeck._tcp` for the instances, and one `dns-sd -L` per paired deck seen for its TXT record's `use=<n>`, each a subprocess read on a thread of its own; browsed again 30 s after `dns-sd` ends (`RESTART_S`). With no `dns-sd` it does not start, and the bridge reaches its decks with no hint. `stop()`, at exit and on SIGTERM, ends every child, and none starts after it |
+| `net_link.py` | The link over Wi-Fi to one paired deck (`deck_id`), a `Link` with a grace of 15 s (`GRACE_S`), one for each deck paired: the deck found by its host — its address when the name does not resolve — TLS with its certificate's SHA-256 compared with the one pinned (no CA trusted), the deck's challenge answered with the HMAC-SHA256 of its nonce under the shared key, then the `@deck` lines read and written on one thread, as an SSL socket is no place for two. It reads its deck's pairing once — again only after the deck served another certificate or refused the answer, or a new pairing (`forget()`) — and looks for its deck only while the bridge wants it (`wanted`), and a deck wanted but not there, or a session lost, is tried again every 5 s (`RETRY_S`). It stands down while the cable has its deck (`cable_has_deck`): the cable wins — its session ends only when the cable's hello names that deck, or names none readably; a session up to another deck is kept and switched to `standby` (§10.6); let loose by the cable going, it waits 2 s (`SETTLE_S`) first, as a cable plugged in can open, close and open again within about 100 ms. A deck not active is sent `standby` (`stand_by()`) and its session dropped 30 s on (`STANDBY_KEEP_S`, §10.6). A deck wanted and missed only as an unreachable host (`EHOSTUNREACH`, `ENETUNREACH`, `EHOSTDOWN`) or an unresolved name for 150 s (`BLOCKED_S`) asks the bridge whether the deck is there all the same (`on_blocked`, the bridge's `unreached()`), once each 150 s; any other miss — refused, timed out, another certificate — ends the run; once the bridge says its local network is lost, each miss is no longer logged (§10.6). Its log says why each session ended |
+| `browse.py` | The paired decks on the network (§10.7): `/usr/bin/dns-sd -B _agentdeck._tcp` for the instances, and one `dns-sd -L` per paired deck seen for its TXT record's `use=<n>`, each a subprocess read on a thread of its own; browsed again 30 s after `dns-sd` ends (`RESTART_S`). With no `dns-sd` it does not start, and the bridge reaches its decks with no hint. `stop()`, at exit and on SIGTERM, ends every child, and none starts after it. `resolves()`: one `dns-sd -G v4 agentdeck-<id>.local`, its address within 3 s (`RESOLVE_S`) or none, the child ended either way — the bridge's check for a lost local network (§10.6) |
 | `plugin_state.py` | Whether the plugin is installed and switched on, from Claude Code's own files: `~/.claude/plugins/installed_plugins.json` and the `enabledPlugins` of each install's scope (§5) |
 | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `hooks/hooks.json` | The plugin and the marketplace that lists it, both this folder (`"source": "./"`); every event of §3 running `hook.py hook --plugin` (§5) |
 
@@ -201,7 +201,8 @@ same `hook.py` and `bridge.py`.
   no answer is cut off, then lets go of the port and the cable and starts the listed version's `bridge.py` itself
   (`successor()`), so the deck is back within about `PLUGIN_CHECK_S` (10 s) of the update — the developer's ask,
   2026-11-05: waiting for the next hook left the deck with no bridge until a session did something. A plugin disabled
-  or uninstalled starts nothing. A hook starts the listed version's `bridge.py`, not
+  or uninstalled starts nothing. The same path restarts a bridge that has lost its local network, starting its own
+  version again (§10.6). A hook starts the listed version's `bridge.py`, not
   its own folder's, as a session opened before the update still runs the old `hook.py`. A folder never listed and
   never marked is `claude --plugin-dir`'s, and stays. Versions before 0.2.1 do none of this, so leaving one takes a
   manual `kill`, as the README says.
@@ -263,6 +264,7 @@ driver — but the bridge does not yet. Until it does, the plugin's hooks never 
 | A question answered on the deck in a real session: Claude Code taking `answers` in `updatedInput` from a `PermissionRequest` hook's `allow`, with a multi-select's labels joined, its terminal prompt going as the deck answers; and what pressing Esc on that prompt leaves behind | Open `[?]` | One real `AskUserQuestion` with the deck attached |
 | A usage limit through the bridge: `StopFailure`'s input with `error` `rate_limit` is read from the docs `[CC]`, the transcript's line from real transcripts `[R]`; neither recorded through the bridge together, so how long after the hook the line is flushed, whether a sub-agent's turn fires its own `StopFailure` with `agent_id`, and whether `rate_limit` also comes for a 429 that is no usage limit — which would leave `limit` `unknown` until the next prompt, there being no line to name a window — are unknown `[?]`. Other `rateLimitType` values, such as a per-model weekly limit, are not read | Open `[?]` | One turn run into a usage limit with `--record` |
 | Several decks, protocol version 5 (§10.6, §10.7): `standby` and `use`, the standby session dropped after `STANDBY_KEEP_S`, and the TXT `use=<n>` counter read through a long-running `dns-sd -L` are tested against stand-in decks and canned `dns-sd` output only; `dns-sd -B`'s lines are as seen `[MAC]` 2026-11-17, and a resolve of a deck with no TXT prints none. That `dns-sd -L` reports a TXT change while it runs, and the version-5 firmware's side, are unseen `[?]` | Open `[?]` | Two version-5 decks paired, one switched to the other by its Connect with a session up and with none |
+| A lost local network (§10.6): seen once `[MAC]` 2026-11-19 — a bridge started by an update's restart reached the deck c1a0 over Wi-Fi, then hours later got only `No route to host` and unresolved `.local` names while Terminal pinged the deck, connected to its port 8443 and resolved it with `dns-sd -G`; a bridge started by a hook reached it at once. Its cause, whether a bridge restarted by the old one gets the network back — it carries the old one's Local Network permission — and whether a blocked bridge's own `dns-sd -G` still finds the deck, are unseen; the detection and the restart are tested against stand-ins only `[?]` | Open `[?]` | The next lost network: the log's `has lost its local network` line, then whether the restarted bridge says `reached over Wi-Fi` or the same line with `not again` |
 | The plugin end to end: installed from the GitHub marketplace, the bridge started by a hook, stopped by a disable and by an uninstall | Open `[?]` | One install from `alxv2016/alxvlabs-agent-bridge` with the deck attached |
 
 ---
@@ -466,7 +468,12 @@ usage as before.
   its capabilities, from its last hello, read again from each new active deck's. The others are on standby. Which
   deck is active (`Bridge.chosen`):
   1. **The cable wins.** A deck the bridge talks to on the cable is active; a deck on both links counts once, as the
-     cable's hello names it (`cable_has()`) and its Wi-Fi link stands down.
+     cable's hello names it (`cable_has()`) and its Wi-Fi link stands down. A Wi-Fi session up as the cable opens is
+     kept until the cable's hello: ended if the hello names its deck, or names none readably; to another deck, kept and
+     told `standby` (`cable_said()`) — not dropped and reached again, which once showed as a session ended `stood down
+     for the cable` and the same deck reached 5 s later `[MAC]` 2026-11-19. The cable going with that session still up
+     and its deck still chosen makes it the bridge's link again, its hello asked, what is held kept: the deck it was,
+     not a switch.
   2. **Otherwise the deck that last sent `use`.** At start, or with no `use` yet, the most recently used paired deck
      the browse sees on the network (§10.7), else the most recently used paired deck (`pick()`); a hello on the cable
      naming a paired deck, and a deck paired on the cable, make it the one too. The link of a deck gone from
@@ -490,7 +497,8 @@ usage as before.
   speaks on the cable the deck talks there; let loose by the cable, the Wi-Fi link waits 2 s (`SETTLE_S`) first (§9).
   A `use` over Wi-Fi while the cable has another deck is answered with `standby`.
 - **`GET /health` says which deck is active and which on standby**: `active` (`id`, `link`, `connected`) and `standby`
-  (each deck told `standby` and not active since: `id`, `connected`), beside the attached deck's `deck`, `port`,
+  (each deck told `standby` and not active since: `id`, `connected`), and `network_blocked` — `deck`, `since` (seconds
+  since the epoch), `why`, `restart` — while the bridge has lost its local network, else null, beside the attached deck's `deck`, `port`,
   `agents`, `id`, `board` and `link` that `install.py --status` reads.
 - **macOS's Local Network privacy can refuse the Wi-Fi link outright.** The bridge runs detached, and the permission
   it has is the app's it was started from, carried through each update's restart: from one without it, every connect to
@@ -498,6 +506,25 @@ usage as before.
   resolves. A deck not reached is logged once a reason — and again each time the cable lets the link loose — as `the
   deck <id> not reached over Wi-Fi: <why>`, with the way out on that error: allow the app in System Settings, Privacy &
   Security, Local Network, or start the bridge from a session that has it.
+- **A bridge can lose its local network while it runs.** One reached its deck over Wi-Fi, then hours later got only
+  `No route to host` and unresolved `.local` names while the Mac reached the deck, until a fresh bridge took over
+  `[MAC]` 2026-11-19 (§8). So a deck wanted and missed only so for 150 s (`net_link.BLOCKED_S`) — past the 120 s a
+  deck's mDNS host record is cached, so a deck switched off is no longer found — makes the bridge ask mDNSResponder
+  itself (`browse.resolves()`, `dns-sd -G v4`). Found there, the bridge has lost its local network
+  (`Bridge.unreached()`):
+  1. **Said once.** `the bridge has lost its local network: the deck <id> answers on it … restarting the bridge
+     restores it`, with what happens next, in place of the per-try line; and `network_blocked` in `GET /health`. A Wi-Fi
+     session opening clears both: `the bridge reaches its local network again`.
+  2. **A bridge the plugin started restarts itself**, through the update's path (§5): its own version started again
+     (`successor()`), the cable's port let go first, so the deck on the cable says hello to the new bridge and gets its
+     snapshot from it. Never while a request or a question is held — the restart waits for it to settle —
+     nor while the port is lent out (`/release`), which a new bridge would take from the flasher (`stop_reason()`).
+  3. **At most once every 30 minutes** (`NET_RESTART_COOLDOWN_S`): the bridge passes the time of its restart to the
+     next in `DECK_BRIDGE_NET_RESTART`, read and dropped as it starts; one restarted for it within that time only says
+     so, and that restarting it from a Claude Code session — `/plugin disable`, then enable — restores it. A bridge run
+     by hand or by `install.py`'s login agent only says so.
+  Not found by `dns-sd` either, the deck is off or away, and nothing is said but the per-try line; asked again each
+  150 s.
 - **The hooks stay on `127.0.0.1`.** Nothing on the network reaches the bridge but the deck's session it opened itself.
 
 ### 10.7 Finding the decks
@@ -506,7 +533,8 @@ The bridge looks for its paired decks on the network so that a deck that boots, 
 is reached at once (`browse.py`). It is standard library only, so it runs macOS's own `dns-sd` as subprocesses.
 
 - **`dns-sd -B _agentdeck._tcp local.` lists the decks**, each line an instance added or removed on an interface:
-  `21:26:04.422  Add  3  11 local.  _agentdeck._tcp.  agentdeck-<id>` `[MAC]` 2026-11-17. An instance counts only as
+  `21:26:04.422  Add  3  11 local.  _agentdeck._tcp.  agentdeck-<id>` `[MAC]` 2026-11-17; before 10:00 the hour is one
+  digit, padded with a space, ` 5:26:25.279  Add …` `[MAC]` 2026-11-19, so a line is read past its leading spaces. An instance counts only as
   `agentdeck-<id>` with an `id` in `paired.json`; anything else on the service is passed over. A deck counts as there
   while any interface lists it.
 - **`dns-sd -L agentdeck-<id> _agentdeck._tcp local.` runs while a paired deck is there**, for its TXT record: the line

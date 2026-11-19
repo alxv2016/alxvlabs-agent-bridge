@@ -7,13 +7,15 @@ on the cable.
     link.start()                             # whether it is wanted and whether the cable has its deck
     link.pause(True)                         # a deck on the cable: the cable wins, and this link stands down
     link.stand_by()                          # not the active deck: `standby`, the session dropped STANDBY_KEEP_S on
+    link.on_blocked = bridge.unreached       # missed as a local network refused, BLOCKED_S on: is the deck there?
 
 A session: TLS to `<host>:<port>` from the deck's pairing — its `address` when the name does not resolve — the
 certificate's SHA-256 compared with the one pinned (no CA is trusted); the deck's `agentdeck-challenge <nonce>` answered
 with `agentdeck-answer <HMAC-SHA256 of the nonce under the shared key>`; its `agentdeck-ok`; then lines both ways,
 written and read on one thread, as an SSL socket is no place for two. A deck wanted but not there, or a session lost,
-is tried again every RETRY_S. With no `deck_id` the link serves the last deck paired, always wanted. Standard library
-only.
+is tried again every RETRY_S. With no `deck_id` the link serves the last deck paired, always wanted. A deck wanted and
+missed only as an unreachable host or an unresolved name for BLOCKED_S asks the bridge whether the deck is there all the
+same (`on_blocked`): then the bridge has lost its local network (DESIGN.md §10.6). Standard library only.
 """
 
 from __future__ import annotations
@@ -40,6 +42,10 @@ CONNECT_S = 10.0     # the TCP connect and the TLS handshake; a dimmed deck runs
 AUTH_S = 10.0        # the challenge, from the handshake done
 STANDBY_KEEP_S = 30.0  # a deck not active keeps its session this long after its `standby`, or after it opened if it
                        # never says hello, then it is dropped: its battery is the owner's choice (DESIGN.md §10.6)
+BLOCKED_S = 150.0    # a wanted deck missed only so — no route, host down, name unresolved — this long asks `on_blocked`,
+                     # then again each BLOCKED_S: past the 120 s a deck's mDNS host record is cached, so a deck
+                     # switched off is no longer resolved by the time the bridge looks (DESIGN.md §10.6)
+LOCAL_ERRNOS = (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN)  # a miss shaped as a local network refused
 POLL_S = 0.05        # how long the thread waits on the socket before it sends what is queued
 OUT_LINES = 256      # lines waiting for the deck; past it a line is dropped, as on the cable
 MAX_LINE = 41 * 1024  # a line past this is dropped: the deck's longest is 40 KB (its kMaxLine)
@@ -90,6 +96,10 @@ class NetLink(Link):
         self.settle_until = 0.0  # time.monotonic() before which this link, let loose, does not connect
         self.miss: tuple[str, int | None] | None = None  # Why the last try did not reach the deck: (why, errno)
         self.said: str | None = None  # The miss last logged: a deck not reached is said once a reason, not every try
+        self.on_blocked = None  # (deck id, host, why) -> whether the bridge finds the deck there all the same
+        self.unreached_since: float | None = None  # time.monotonic() of the first of the misses shaped as a local network
+        self.asked_at: float | None = None  # time.monotonic() at which `on_blocked` was last asked
+        self.blocked = False  # The bridge said its local network is lost: each miss no longer logged
 
     @property
     def connected(self) -> bool:
@@ -149,6 +159,7 @@ class NetLink(Link):
             self.settle_until = time.monotonic() + SETTLE_S
         if paused:
             self.said = None  # Let loose again later, a deck still not reached is said again
+            self.unreached_since = None
         self.paused = paused
         self.wake.set()
 
@@ -279,6 +290,7 @@ class NetLink(Link):
     def run(self) -> None:
         while not self.stopping:
             if self.paused or self.cable_has_deck() or not self.wanted():
+                self.unreached_since = None  # Not looked for: a run of misses starts again when it is
                 self.wake.wait(RETRY_S)
                 self.wake.clear()
                 continue
@@ -293,11 +305,13 @@ class NetLink(Link):
             self.miss = ("no pairing for it in the Keychain", None) if deck_id and record is None else None
             session = self.connect(deck_id, record) if record else None
             if session is None:
+                self.note_miss(deck_id, record)
                 self.tell_miss(deck_id)
                 self.wake.wait(RETRY_S)
                 self.wake.clear()
                 continue
-            self.miss = self.said = None
+            self.miss = self.said = self.unreached_since = None
+            self.blocked = False
             tls, early = session
             if self.paused or self.cable_has_deck():  # the cable opened while this one connected: the cable wins
                 tls.close()
@@ -320,12 +334,36 @@ class NetLink(Link):
             if self.on_lost:
                 self.on_lost()
 
+    def local_miss(self) -> bool:
+        """Whether the last miss is shaped as a local network refused: no route, the host down, the name unresolved."""
+        if self.miss is None:
+            return False
+        why, err = self.miss
+        return err in LOCAL_ERRNOS or why.startswith("gaierror")
+
+    def note_miss(self, deck_id: str | None, record: dict | None) -> None:
+        """A run of misses shaped as a local network refused, BLOCKED_S long, asks the bridge whether the deck is there
+        all the same — once each BLOCKED_S, as the bridge's check runs `dns-sd`. Any other miss ends the run: a deck
+        that refuses, times out or serves another certificate is on the network."""
+        if not self.local_miss() or deck_id is None or record is None or self.stopping:
+            self.unreached_since = None
+            return
+        now = time.monotonic()
+        if self.unreached_since is None:
+            self.unreached_since = now
+        if self.on_blocked is None or now - self.unreached_since < BLOCKED_S \
+                or (self.asked_at is not None and now - self.asked_at < BLOCKED_S):
+            return
+        self.asked_at = now
+        if self.on_blocked(deck_id, str(record.get("host", "")), self.miss[0]):
+            self.blocked = True
+
     def tell_miss(self, deck_id: str | None) -> None:
         """Why the paired deck was not reached, logged once a reason: a try fails every RETRY_S, and the log would fill.
         `No route to host` to a deck that answers a ping from Terminal is macOS's Local Network privacy: the bridge runs
         detached, and the permission it gets is that of the app it was started from (DESIGN.md §10.6)."""
-        if deck_id is None or self.miss is None or self.miss[0] == self.said:
-            return
+        if deck_id is None or self.miss is None or self.miss[0] == self.said or self.blocked or self.stopping:
+            return  # Blocked: the bridge has said so once, and why
         why, err = self.miss
         hint = ""
         if err in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN) and sys.platform == "darwin":

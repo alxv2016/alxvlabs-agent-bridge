@@ -5,6 +5,7 @@ session up.
     browse = Browse(pairing.paired, on_seen=bridge.deck_seen, on_gone=bridge.deck_gone, on_use=bridge.deck_used)
     browse.start()      # False with no dns-sd: the bridge then reaches its decks as they are wanted, with no hint
     browse.rescan()     # a deck paired since: resolved now if it is already there
+    resolves("agentdeck-3f2a.local")  # its address as mDNSResponder finds it, within RESOLVE_S, or None
 
 The bridge is standard library only, so the browse is `dns-sd -B` and one `dns-sd -L` per paired deck seen, each a
 subprocess read line by line on a thread of its own. What it finds is a hint: it makes the bridge connect, and only the
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import queue
 import re
 import subprocess
 import threading
@@ -26,9 +28,13 @@ DNS_SD = "/usr/bin/dns-sd"
 SERVICE = "_agentdeck._tcp"
 PREFIX = "agentdeck-"  # A deck's mDNS instance and host name: agentdeck-<id> (the knob's AGENT_DECK §19.9)
 RESTART_S = 30.0       # dns-sd ended by itself: browsed again this long after
-# `21:26:04.422  Add        3  11 local.               _agentdeck._tcp.     agentdeck-40c8` [MAC] 2026-11-17
-BROWSE_LINE = re.compile(r"^\S+\s+(Add|Rmv)\s+\d+\s+(\d+)\s+\S+\s+_agentdeck\._tcp\.\s+(\S.*?)\s*$")
+RESOLVE_S = 3.0        # how long `resolves()` waits for an address
+# `21:26:04.422  Add        3  11 local.               _agentdeck._tcp.     agentdeck-40c8` [MAC] 2026-11-17; before
+# 10:00 the hour is one digit, padded with a space: ` 5:26:25.279  Add        2  11 local. …` [MAC] 2026-11-19
+BROWSE_LINE = re.compile(r"^\s*\S+\s+(Add|Rmv)\s+\d+\s+(\d+)\s+\S+\s+_agentdeck\._tcp\.\s+(\S.*?)\s*$")
 USE = re.compile(r"(?:^|\s)use=(\d{1,9})(?=\s|$)")
+# `dns-sd -G v4`: ` 5:26:16.896  Add  40000002      11  agentdeck-c1a0.local.  192.168.86.48  120` [MAC] 2026-11-19
+ADDRESS_LINE = re.compile(r"^\s*\S+\s+Add\s+\S+\s+\d+\s+(\S+)\s+(\d{1,3}(?:\.\d{1,3}){3})(?:\s|$)")
 
 
 def deck_of(instance: str) -> str | None:
@@ -46,6 +52,42 @@ def use_count(txt_line: str) -> int | None:
         return None
     m = USE.search(txt_line)
     return int(m.group(1)) if m else None
+
+
+def resolves(host: str, timeout: float = RESOLVE_S, popen=subprocess.Popen, dns_sd: str = DNS_SD) -> str | None:
+    """The IPv4 address `dns-sd -G v4 <host>` finds for a deck's `.local` name within `timeout`, or None: no such line,
+    a negative answer, no dns-sd, or a host that is not an mDNS name. mDNSResponder answers it, not the bridge's own
+    lookup, so a deck found here while every connect from the bridge fails says the network has the deck and the bridge
+    is shut out of it (DESIGN.md §10.6). The child is ended either way."""
+    name = host.rstrip(".").lower()
+    if not name.endswith(".local") or (popen is subprocess.Popen and not os.access(dns_sd, os.X_OK)):
+        return None
+    try:
+        proc = popen([dns_sd, "-G", "v4", name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                     bufsize=1)
+    except OSError:
+        return None
+    found: queue.Queue = queue.Queue()
+
+    def read():
+        try:
+            for line in proc.stdout:
+                m = ADDRESS_LINE.match(line)
+                if m and m.group(1).rstrip(".").lower() == name and m.group(2) != "0.0.0.0" \
+                        and "No Such Record" not in line:
+                    found.put(m.group(2))
+                    return
+        except (OSError, ValueError):
+            pass
+        found.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        return found.get(timeout=timeout)
+    except queue.Empty:
+        return None
+    finally:
+        Browse.end(proc)
 
 
 class Browse:

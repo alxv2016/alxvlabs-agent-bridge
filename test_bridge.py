@@ -1126,6 +1126,14 @@ class Plugin(unittest.TestCase):
             os.remove(os.path.join(new, "bridge.py"))
             self.assertIsNone(bridge.successor(bridge.UPDATED, hook.PLUGIN, old, d))  # nothing there to start
 
+    def test_a_bridge_that_lost_its_network_starts_its_own_version_again(self):
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as own:
+            open(os.path.join(own, "bridge.py"), "w").close()
+            d = self.install(tmp, own)
+            self.assertEqual(bridge.successor(bridge.NETWORK_LOST, hook.PLUGIN, own, d), os.path.realpath(own))
+            self.claude_dir(tmp, user={"enabledPlugins": {self.KEY: False}})
+            self.assertIsNone(bridge.successor(bridge.NETWORK_LOST, hook.PLUGIN, own, d))  # switched off: nothing
+
     def test_a_held_request_keeps_an_updated_bridge_until_it_settles(self):
         b = bridge.Bridge(None, io.StringIO(), hold_s=5)
         self.assertFalse(b.holding())
@@ -3076,12 +3084,216 @@ class SeveralDecks(unittest.TestCase):
         seen.seen("beef")  # a late Add: no child after stop
         self.assertEqual(len(procs), 3)
 
+    # A cable deck beside a Wi-Fi deck (DESIGN.md §10.6) ---------------------------------------------------------------
+
+    def test_another_deck_on_the_cable_keeps_the_wifi_session_on_standby(self):
+        self.set_paired("c1a0")
+        b, cable, nets = self.fakes("c1a0")
+        b.pairing_run = lambda argv, **k: subprocess.CompletedProcess(argv, 44, "", "")  # 3778 has no pairing
+        nets["c1a0"].open()
+        nets["c1a0"].hello()
+        self.assertIs(b.link, nets["c1a0"])
+        t, result = Hold().held(b)
+        cable.open()
+        self.assertEqual(nets["c1a0"].paused, [])  # its session waits for the cable's hello
+        cable.hello("3778")  # the round deck, not paired
+        self.assertNotIn(True, nets["c1a0"].paused)  # never stood down: no drop, no reconnect
+        self.assertEqual(nets["c1a0"].sent[-1], {"type": "standby"})
+        self.assertIs(b.link, cable)
+        self.assertIn("request", [r["type"] for r in cable.sent])
+        self.assertEqual(b.health()["standby"], [{"id": "c1a0", "connected": True}])
+        cable.lose()  # unplugged: the Wi-Fi deck kept is the bridge's link again, what is held kept
+        self.assertIs(b.link, nets["c1a0"])
+        self.assertEqual(nets["c1a0"].sent[-1], {"type": "hello"})
+        nets["c1a0"].hello()
+        self.assertIn("request", [r["type"] for r in nets["c1a0"].sent[-6:]])
+        self.assertTrue(t.is_alive())
+        nets["c1a0"].on_record({"type": "decision", "id": 1, "allow": True})
+        t.join(2)
+        self.assertEqual(result["answer"], "allow")
+
+    def test_the_same_deck_on_the_cable_ends_its_wifi_session(self):
+        self.set_paired("c1a0")
+        b, cable, nets = self.fakes("c1a0")
+        nets["c1a0"].open()
+        nets["c1a0"].hello()
+        cable.open()
+        cable.hello("c1a0")
+        self.assertEqual(nets["c1a0"].paused, [True])  # the cable wins: its Wi-Fi session ends
+        self.assertNotIn({"type": "standby"}, nets["c1a0"].sent)
+
+    def test_a_cable_deck_with_unreadable_names_stands_every_wifi_session_down(self):
+        self.set_paired("c1a0")
+        b, cable, nets = self.fakes("c1a0")
+        nets["c1a0"].open()
+        nets["c1a0"].hello()
+        cable.open()
+        cable.on_record({"type": "hello", "version": 5, "id": "NOT OK", "board": "x", "link": "usb"})
+        self.assertEqual(nets["c1a0"].paused, [True])  # any could be the cable's
+
+    def test_a_wifi_session_through_a_cable_handoff_over_real_sessions(self):
+        net_link.STANDBY_KEEP_S = 5.0
+        self.set_paired("c1a0")
+        decks = self.decks("c1a0")
+        b, links = self.wifi_bridge(decks)
+        b.pairing_run = lambda argv, **k: subprocess.CompletedProcess(argv, 44, "", "")
+        self.assertTrue(until(lambda: "reset" in decks["c1a0"].types()))
+        cable = CableFake()
+        b.attach(cable)
+        cable.open()
+        cable.hello("3778")  # another deck plugged in
+        self.assertTrue(until(lambda: "standby" in decks["c1a0"].types()))
+        time.sleep(0.3)  # many RETRY_S: a session dropped would have been made again by now
+        self.assertEqual(len(decks["c1a0"].sessions), 1)  # kept, not dropped and reached again
+        self.assertFalse(decks["c1a0"].sessions[0]["ended"].is_set())
+        self.assertNotIn("stood down for the cable", self.err.getvalue())
+
     def test_the_link_of_a_deck_no_longer_paired_idles(self):
         self.set_paired("aaaa")
         b, _, nets = self.fakes("aaaa", "zzzz")
         b.visits["zzzz"] = time.monotonic() + 60
         self.assertFalse(b.wanted(nets["zzzz"]))
         self.assertTrue(b.wanted(nets["aaaa"]))
+
+
+class LostNetwork(unittest.TestCase):
+    """A bridge shut out of its local network (DESIGN.md §10.6): a deck missed as an unreachable host while `dns-sd`
+    finds it is said once, in the log and /health, and a plugin's bridge restarts itself — with stand-ins only."""
+
+    G_LINES = ["DATE: ---Thu 19 Nov 2026---\n", " 5:26:16.895  ...STARTING...\n",
+               "Timestamp     A/R  Flags         IF  Hostname                               Address      TTL\n",
+               " 5:26:16.896  Add  40000002      11  agentdeck-c1a0.local.                  192.168.1.48  120\n"]
+
+    def setUp(self):
+        saved = (net_link.RETRY_S, net_link.SETTLE_S, net_link.BLOCKED_S)
+
+        def restore():
+            net_link.RETRY_S, net_link.SETTLE_S, net_link.BLOCKED_S = saved
+
+        self.addCleanup(restore)
+        net_link.RETRY_S, net_link.SETTLE_S, net_link.BLOCKED_S = 0.02, 0.0, 0.2
+        err = contextlib.redirect_stderr(io.StringIO())
+        self.err = err.__enter__()
+        self.addCleanup(err.__exit__, None, None, None)
+
+    def dns_sd(self, lines):
+        """A stand-in `dns-sd -G`: its lines, then nothing until it is ended."""
+        started = []
+
+        class Proc:
+            def __init__(self, argv, **kw):
+                started.append(argv)
+                self.ended = threading.Event()
+                self.stdout = self.out()
+
+            def out(self):
+                yield from lines
+                self.ended.wait(5)
+
+            def terminate(self):
+                self.ended.set()
+
+        return Proc, started
+
+    def unreachable_bridge(self, found=True, may_restart=True, miss=("OSError: No route to host", errno.EHOSTUNREACH)):
+        """A bridge whose real NetLink to c1a0 fails every try with `miss`, and whose dns-sd finds c1a0 or not."""
+        popen, started = self.dns_sd(self.G_LINES if found else [])
+        b = bridge.Bridge(None, io.StringIO(), hold_s=5)
+        b.probe = lambda host: browse.resolves(host, timeout=0.3, popen=popen)
+        b.may_restart = may_restart
+        b.paired = lambda: ["c1a0"]
+        record = {"host": "agentdeck-c1a0.local", "address": "192.168.1.48", "port": 8443}
+        link = net_link.NetLink(lambda: ["c1a0"], lambda i: record, deck_id="c1a0",
+                                on_log=lambda line: print(f"bridge: {line}", file=sys.stderr))
+
+        def refused(deck_id, rec):
+            link.miss = miss
+            return None
+
+        link.connect = refused
+        b.attach(link)
+        self.addCleanup(lambda: (setattr(link, "stopping", True), link.pause(True)))
+        return b, link, started
+
+    def test_a_deck_found_by_dns_sd_but_never_reached_is_a_lost_network(self):
+        b, link, started = self.unreachable_bridge()
+        link.start()
+        self.assertTrue(until(lambda: b.network_lost is not None, 3))
+        time.sleep(0.5)  # BLOCKED_S more: said once, the probe not run again
+        said = [line for line in self.err.getvalue().splitlines() if bridge.NETWORK_LOST in line]
+        self.assertEqual(len(said), 1)
+        self.assertIn("the deck c1a0 answers on it", said[0])
+        self.assertIn("restarting the bridge restores it", said[0])
+        self.assertEqual(len(started), 1)
+        self.assertEqual(started[0], [browse.DNS_SD, "-G", "v4", "agentdeck-c1a0.local"])
+        blocked = b.health()["network_blocked"]
+        self.assertEqual((blocked["deck"], blocked["why"], blocked["restart"]),
+                         ("c1a0", "OSError: No route to host", True))
+        self.assertTrue(b.restart_wanted)
+        self.assertEqual(bridge.stop_reason(b, None), bridge.NETWORK_LOST)
+        self.assertEqual(sum("not reached over Wi-Fi" in line for line in self.err.getvalue().splitlines()), 1, self.err.getvalue())
+
+    def test_the_restart_waits_for_a_held_request_and_a_lent_port(self):
+        b, link, _ = self.unreachable_bridge()
+        link.start()
+        self.assertTrue(until(lambda: b.restart_wanted, 3))
+        b.waiting[7] = [threading.Event(), None]  # a request held
+        self.assertIsNone(bridge.stop_reason(b, None))
+        b.waiting.clear()
+        cable = CableFake()
+        cable.released_until = time.time() + 60  # the port lent out for a flash
+        b.attach(cable)
+        self.assertIsNone(bridge.stop_reason(b, None))
+        cable.released_until = 0.0
+        self.assertEqual(bridge.stop_reason(b, None), bridge.NETWORK_LOST)
+
+    def test_a_deck_dns_sd_does_not_find_is_away_not_a_lost_network(self):
+        b, link, started = self.unreachable_bridge(found=False)
+        link.start()
+        self.assertTrue(until(lambda: len(started) >= 2, 3))  # asked again each BLOCKED_S
+        self.assertIsNone(b.network_lost)
+        self.assertIsNone(b.health()["network_blocked"])
+        self.assertFalse(b.restart_wanted)
+
+    def test_another_miss_ends_the_run(self):
+        b, link, started = self.unreachable_bridge(miss=("TimeoutError: timed out", None))
+        link.start()
+        time.sleep(0.6)
+        self.assertEqual(started, [])  # a deck that times out is on the network: never asked
+        self.assertIsNone(b.network_lost)
+
+    def test_restarted_for_it_lately_it_only_says_so(self):
+        b, link, _ = self.unreachable_bridge(may_restart=False)
+        b.restarted_at = time.time() - 600
+        link.start()
+        self.assertTrue(until(lambda: b.network_lost is not None, 3))
+        self.assertFalse(b.restart_wanted)
+        self.assertIsNone(bridge.stop_reason(b, None))
+        self.assertIn("restarted itself for this 10 min ago, so not again", self.err.getvalue())
+
+    def test_a_session_opened_clears_it(self):
+        b, link, _ = self.unreachable_bridge()
+        link.start()
+        self.assertTrue(until(lambda: b.restart_wanted, 3))
+        link.stopping = True
+        b.on_open(source=NetFake("c1a0"))  # a session after all
+        self.assertIsNone(b.network_lost)
+        self.assertFalse(b.restart_wanted)
+        self.assertIn("reaches its local network again", self.err.getvalue())
+
+    def test_resolves_reads_dns_sd_and_ends_it(self):
+        popen, started = self.dns_sd(self.G_LINES)
+        self.assertEqual(browse.resolves("agentdeck-c1a0.local.", popen=popen), "192.168.1.48")
+        negative = [" 5:26:16.896  Add  40000000       0  agentdeck-c1a0.local.  0.0.0.0  120   No Such Record\n"]
+        popen, _ = self.dns_sd(negative)
+        self.assertIsNone(browse.resolves("agentdeck-c1a0.local", timeout=0.2, popen=popen))
+        popen, never = self.dns_sd(self.G_LINES)
+        self.assertIsNone(browse.resolves("192.168.1.48", popen=popen))  # not an mDNS name: not asked
+        self.assertEqual(never, [])
+
+    def test_the_browse_reads_a_line_before_ten(self):
+        m = browse.BROWSE_LINE.match(" 5:26:25.279  Add        2  11 local.               _agentdeck._tcp.     agentdeck-c1a0")
+        self.assertEqual(m.groups(), ("Add", "11", "agentdeck-c1a0"))
 
 
 if __name__ == "__main__":

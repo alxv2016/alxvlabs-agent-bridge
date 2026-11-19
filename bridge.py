@@ -37,6 +37,11 @@ wins; else the deck that last sent `use`; else, at start, the most recently used
 (browse.py, DESIGN.md §10.6, §10.7). A deck reached that is not active is told `standby` and dropped after
 STANDBY_KEEP_S.
 
+A wanted deck missed only as an unreachable host or an unresolved name for net_link.BLOCKED_S, while `dns-sd` finds it,
+means this process has lost its local network — seen on a bridge hours old while a fresh one reached the deck at once,
+its cause unknown: said once, in the log and in GET /health (`network_blocked`), and a bridge the plugin
+started restarts itself, once no request is held, at most once each NET_RESTART_COOLDOWN_S (DESIGN.md §10.6).
+
 It takes 127.0.0.1's port before the deck's, and goes quietly when another bridge has it: one bridge at a time.
 --plugin NAME is how the Claude Code plugin's hook.py starts it: every PLUGIN_CHECK_S it reads Claude Code's own
 files (plugin_state.py) and stops once the plugin, seen installed, is disabled or uninstalled, or its folder is gone
@@ -65,7 +70,7 @@ import net_link
 import pairing
 import plugin_state
 import wifi
-from browse import Browse
+from browse import Browse, resolves
 from link import USB, WIFI, Link
 from net_link import NetLink
 from serial_link import SerialLink
@@ -95,6 +100,9 @@ ORPHAN_MARK = ".orphaned_at"  # Claude Code's mark on a version's folder an upda
 UPDATED = "a newer version of the plugin is installed"
 FOLDER_GONE = "the plugin's folder is gone (updated or uninstalled)"
 PLUGIN_CHECK_S = 10  # How often a bridge the plugin started looks whether the plugin is still installed and on
+NETWORK_LOST = "the bridge has lost its local network"
+NET_RESTART_COOLDOWN_S = 1800  # A bridge restarted for its lost local network does not restart again for it this soon
+NET_RESTART_ENV = "DECK_BRIDGE_NET_RESTART"  # When the bridge before restarted for it, in seconds since the epoch
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -152,15 +160,30 @@ class PluginWatch:
 def successor(why: str, name: str, own: str = HERE, claude_dir: str = plugin_state.CLAUDE_DIR) -> str | None:
     """The folder whose bridge takes over from one stopping for `why`, or None: an update hands the deck to the new
     version at once, not at the next hook, which may be long in coming (DESIGN.md §5). A plugin disabled or
-    uninstalled hands over to nothing."""
-    if why not in (UPDATED, FOLDER_GONE):
+    uninstalled hands over to nothing. A bridge that lost its local network hands over to the listed version, its own
+    while it is listed."""
+    if why not in (UPDATED, FOLDER_GONE, NETWORK_LOST):
         return None
     if not plugin_state.installed(name, claude_dir) or not plugin_state.enabled(name, claude_dir):
         return None
     folder = plugin_state.current_folder(name, own, claude_dir)
+    if why == NETWORK_LOST:  # The same version again, a process of its own (DESIGN.md §10.6)
+        return folder if os.path.isfile(os.path.join(folder, "bridge.py")) else None
     if os.path.realpath(folder) == os.path.realpath(own) or not os.path.isfile(os.path.join(folder, "bridge.py")):
         return None
     return folder
+
+
+def stop_reason(bridge, gone: str | None) -> str | None:
+    """Why the ticker stops the bridge now, given what the plugin's watch says (`gone`): that, or the local network
+    lost and a restart wanted — never out from under an answer, as the next look finds the request settled, and never
+    while the port is lent out, which a bridge started now would take from the flasher (DESIGN.md §5, §10.6)."""
+    why = gone
+    if why is None and bridge.restart_wanted and not bridge.lent():
+        why = NETWORK_LOST
+    if why in (UPDATED, NETWORK_LOST) and bridge.holding():
+        return None
+    return why
 
 
 class Bridge:
@@ -208,6 +231,12 @@ class Bridge:
         self.versions: dict[str, int] = {}  # Each deck's version from its last hello, by id
         self.switching: tuple[str, str | None] | None = None  # A `use` taken, before its hello: (its id, chosen before)
         self.used_at: dict[str, float] = {}  # Deck id -> time.monotonic() of its last visit at a TXT `use` change
+        # The local network lost (DESIGN.md §10.6) ------------------------------------------------------------------
+        self.probe = resolves  # Whether mDNSResponder finds a deck's name: (host) -> its address or None; a fake in tests
+        self.network_lost: dict | None = None  # Said once: the deck, since when, why, and whether the bridge restarts
+        self.may_restart = False  # main sets it: started by the plugin, and not restarted for this lately
+        self.restarted_at: float | None = None  # When the bridge before this one restarted for it, from NET_RESTART_ENV
+        self.restart_wanted = False  # The ticker restarts the bridge once no request is held
 
     # The deck on the cable --------------------------------------------------------------------------------------
 
@@ -222,6 +251,8 @@ class Bridge:
             link.cable_has_deck = functools.partial(self.cable_has, link)  # It waits while the cable has its deck
         if hasattr(link, "wanted"):
             link.wanted = functools.partial(self.wanted, link)  # It looks for its deck only while the bridge wants it
+        if hasattr(link, "on_blocked"):
+            link.on_blocked = functools.partial(self.unreached, link)  # Its deck missed as a local network refused
         link.on_record = functools.partial(self.on_record, source=link)
         link.on_open = functools.partial(self.on_open, source=link)
         link.on_lost = functools.partial(self.on_lost, source=link)
@@ -338,9 +369,11 @@ class Bridge:
     def on_open(self, source: Link | None = None) -> None:
         """A link opened to the deck: it is the bridge's link now, and asks the deck to say hello. The deck may still
         be booting and miss this — then its own hello at start does the asking — so the snapshot waits for the deck's
-        hello, sent once it listens. The cable wins: a deck on it stands the Wi-Fi link down (DESIGN.md §10.6)."""
+        hello, sent once it listens. The cable wins: a deck on it stands the Wi-Fi link down — a session up to a deck
+        named waits for the cable's hello, which says whether it is that deck's (`cable_said`, DESIGN.md §10.6)."""
         source = source if source is not None else self.link
         if getattr(source, "kind", "") != USB:
+            self.network_back()
             if self.cable_has(source):
                 if hasattr(source, "pause"):
                     source.pause(True)  # Opened as the cable did: the cable wins, and this one stands down
@@ -374,7 +407,10 @@ class Bridge:
             self.link = source
             self.cable_id, self.cable_known = None, False
         for other in self.links:
-            if other is not source and hasattr(other, "pause"):
+            # A Wi-Fi session up to a deck named stays until the cable's hello says whose deck it has: ended only if it
+            # is that deck's; another's is switched to `standby` (`cable_said`), not dropped and reached again.
+            if other is not source and hasattr(other, "pause") \
+                    and not (other.connected and getattr(other, "deck_id", None) is not None):
                 other.pause(True)
         source.send({"type": "hello"})
 
@@ -472,20 +508,27 @@ class Bridge:
             self.on_standby.discard(named["id"])
 
     def cable_said(self, version: int) -> None:
-        """The cable's hello read: which deck it has. The Wi-Fi links of the other decks are let loose, and the decks
-        that may not know the cable has it — the one chosen before, those on the network — are told `standby`. With
-        its names unreadable, every Wi-Fi link stays down, as any could be its."""
+        """The cable's hello read: which deck it has. Its deck's Wi-Fi session ends; the Wi-Fi links of the other decks
+        are let loose, a session up to one kept and told `standby` — not dropped and reached again — and the decks that
+        may not know the cable has it — the one chosen before, those on the network — are told `standby`. With its
+        names unreadable, every Wi-Fi link stands down, as any could be its (DESIGN.md §10.6)."""
         with self.lock:
             self.cable_id = self.named["id"] if self.named else None
             self.cable_known = version < NAMED_VERSION or self.named is not None
             known, cable_id, before = self.cable_known, self.cable_id, self.before_cable
-        if not known:
-            return
         for link in self.net_links():
             deck_id = getattr(link, "deck_id", None)
-            if deck_id is not None and deck_id != cable_id and hasattr(link, "pause"):
-                link.pause(False)
-        self.tell_others(cable_id, also=before)
+            if deck_id is None or not hasattr(link, "pause"):
+                continue  # Stood down as the cable opened: it may be the cable's deck, whichever that is
+            if not known or deck_id == cable_id:
+                if link.connected:
+                    link.pause(True)  # The cable's deck, or perhaps: its Wi-Fi session ends, the cable wins
+                continue
+            link.pause(False)
+            if link.connected:
+                self.tell_standby(link)  # Another deck's session, kept: on standby while the cable has its deck
+        if known:
+            self.tell_others(cable_id, also=before)
 
     def use(self, source) -> None:
         """A deck's `use`: make it the active deck. Taken from the cable or an authenticated Wi-Fi session only; it
@@ -538,7 +581,8 @@ class Bridge:
     def on_lost(self, source: Link | None = None) -> None:
         """The deck gone — unplugged, reset, or the port lent out. On the cable nothing will answer what is held, so
         it goes back at once; on a link with a grace it is kept that long for the deck to come back (DESIGN.md
-        §10.6). A link the deck was not on going changes nothing."""
+        §10.6). The cable going with the chosen deck's Wi-Fi session still up makes that session the link again, what
+        is held kept. A link the deck was not on going changes nothing."""
         if source is not None and self.link is not None and source is not self.link:
             deck_id = getattr(source, "deck_id", None)
             with self.lock:
@@ -572,6 +616,20 @@ class Bridge:
             for other in self.links:
                 if other is not source and hasattr(other, "pause"):
                     other.pause(False)  # Off the cable: the Wi-Fi link looks for the deck
+            with self.lock:
+                # The chosen deck's Wi-Fi session kept through the cable, still up: the bridge's link again, its hello
+                # asked — the deck it was, not a switch.
+                back = next((other for other in self.net_links() if other.connected and self.leads(other)
+                             and getattr(other, "deck_id", None) is not None), None)
+                if back is not None:
+                    self.link = back
+                    if hasattr(back, "activate"):
+                        back.activate()
+                    if getattr(back, "deck_id", None):
+                        self.on_standby.discard(back.deck_id)
+            if back is not None:
+                back.send({"type": "hello"})  # Its hello brings the snapshot; what is held stays held
+                return
         with self.wifi_lock:
             self.wifi_offered, self.wifi_secure = [], {}  # A deck back asks again with a scan of its own
             self.pair_key = None  # And is paired again with the next network it is sent
@@ -773,6 +831,50 @@ class Bridge:
         print(f"bridge: the deck {deck_id} asks to be the active deck: reaching it", file=sys.stderr)
         self.visit(deck_id, any_version=True)
 
+    # The local network lost (DESIGN.md §10.6) ---------------------------------------------------------------------
+
+    def unreached(self, link, deck_id: str, host: str, why: str) -> bool:
+        """`link`'s deck, wanted, missed only as a local network refused for net_link.BLOCKED_S: whether the bridge has
+        lost its local network — `dns-sd` finds the deck's name all the same. Said once, with the way back; a bridge
+        the plugin started restarts itself once no request is held, at most once a NET_RESTART_COOLDOWN_S."""
+        if not self.wanted(link):
+            return False
+        with self.lock:
+            if self.network_lost is not None:
+                return True
+        address = self.probe(host) if self.probe is not None else None
+        if address is None:
+            return False  # Not found either: the deck is off or away, not the bridge shut out
+        with self.lock:
+            if self.network_lost is not None:
+                return True
+            restart = self.may_restart
+            self.network_lost = {"deck": deck_id, "since": int(time.time()), "why": why, "restart": restart}
+            self.restart_wanted = restart
+        if restart:
+            then = "; it restarts itself now, or once no request is held"
+        elif self.restarted_at is not None:
+            then = (f"; it restarted itself for this {max(1, round((time.time() - self.restarted_at) / 60))} min ago, so "
+                    "not again: restart it from a Claude Code session (/plugin disable, then enable)")
+        else:
+            then = "; restart it: /plugin disable, then enable, or stop it and run it again"
+        print(f"bridge: {NETWORK_LOST}: the deck {deck_id} answers on it ({host} found by dns-sd) while every connect "
+              f"from the bridge has failed for over {net_link.BLOCKED_S:g} s ({why}); restarting the bridge restores "
+              f"it{then}", file=sys.stderr)
+        return True
+
+    def network_back(self) -> None:
+        """A Wi-Fi session opened: the local network is the bridge's again, and no restart is wanted."""
+        with self.lock:
+            if self.network_lost is None:
+                return
+            self.network_lost, self.restart_wanted = None, False
+        print("bridge: the bridge reaches its local network again", file=sys.stderr)
+
+    def lent(self) -> bool:
+        """Whether the cable's port is lent out (/release): a bridge started now would take it from the flasher."""
+        return any(getattr(link, "released_until", 0.0) > time.time() for link in self.links)
+
     def health(self) -> dict:
         """What GET /health says: the deck the records go to, as before, and which deck is active and which on
         standby (DESIGN.md §10.6)."""
@@ -789,7 +891,8 @@ class Bridge:
                 "id": named.get("id"), "board": named.get("board"), "link": link.kind if ready else None,
                 "active": {"id": active, "link": link.kind if ready else None, "connected": ready}
                 if active is not None or ready else None,
-                "standby": sorted(standby, key=lambda d: d["id"])}
+                "standby": sorted(standby, key=lambda d: d["id"]),
+                "network_blocked": dict(self.network_lost) if self.network_lost is not None else None}
 
     def ping(self) -> None:
         if self.link is not None:
@@ -1080,6 +1183,12 @@ def main() -> int:
     server.RequestHandlerClass = handler(bridge)
     watch = PluginWatch(args.plugin) if args.plugin else None
     stopped: dict[str, str] = {}
+    try:  # Read and dropped: only a restart for the lost local network passes it on, not an update's
+        bridge.restarted_at = float(os.environ.pop(NET_RESTART_ENV, ""))
+    except ValueError:
+        bridge.restarted_at = None
+    bridge.may_restart = bool(args.plugin) and not (
+        bridge.restarted_at is not None and time.time() - bridge.restarted_at < NET_RESTART_COOLDOWN_S)
 
     def ticker():
         beat = 0
@@ -1092,9 +1201,7 @@ def main() -> int:
             beat += 1
             if beat % int(PING_S) == 0:
                 bridge.ping()
-            why = watch.gone() if watch and beat % PLUGIN_CHECK_S == 0 else None
-            if why == UPDATED and bridge.holding():
-                why = None  # Not out from under an answer: the next look finds the request settled
+            why = stop_reason(bridge, watch.gone() if watch and beat % PLUGIN_CHECK_S == 0 else None)
             if why:
                 print(f"bridge: {why}; stopping", file=sys.stderr)
                 stopped["why"] = why
@@ -1121,9 +1228,13 @@ def main() -> int:
             if isinstance(link, SerialLink):
                 link.stopping = True
                 link.close()
+        again = stopped.get("why") == NETWORK_LOST
+        if again:
+            os.environ[NET_RESTART_ENV] = str(int(time.time()))  # The next bridge does not restart for it again soon
         try:
             hook.start_bridge(folder)
-            print(f"bridge: started the new version from {folder}; it takes the deck from here", file=sys.stderr)
+            print(f"bridge: started {'again' if again else 'the new version'} from {folder}; it takes the deck from "
+                  "here", file=sys.stderr)
         except OSError as e:
             print(f"bridge: could not start the new version ({e}); the next hook will", file=sys.stderr)
     return 0
