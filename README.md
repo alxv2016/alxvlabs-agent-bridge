@@ -1,25 +1,24 @@
 # Agent deck bridge
 
-The agent deck is a small knob display that sits on your desk and shows what Claude Code is doing: your
-plan's usage, each session and sub-agent at work, and permission requests and questions you can answer with the knob. This
-bridge is the part that runs on your Mac. It takes what Claude Code reports and sends it to the deck over the
-USB-C cable — or over Wi-Fi, for a deck that pairs on the cable first — and it sends your answers back.
+The bridge connects Claude Code to an ALXV Labs agent deck, a small display designed for Claude Code that sits on
+your desk and shows what Claude Code is doing: your plan's usage, each session and sub-agent at work, and the
+permission requests and questions you can answer from the deck. The bridge is the part that runs on your Mac. It takes
+what Claude Code reports and sends it to the deck over the USB-C cable — or over Wi-Fi, for a deck that pairs on the
+cable first — and sends your answers back.
 
 It is a Claude Code plugin, `alxvlabs-agent-deck`, and a folder of Python scripts with nothing to install beyond
-Python itself. It drives either deck: the round 1.8-inch knob,
-[alxv2016/claude-agent-deck](https://github.com/alxv2016/claude-agent-deck), on the cable or Wi-Fi, and the Nextion
-deck, [alxv2016/nextion-agent-deck](https://github.com/alxv2016/nextion-agent-deck), on the cable.
+Python itself. Every ALXV Labs agent deck speaks the same link, so one bridge drives any of them.
 
 ## What you need
 
 - A Mac with Python 3.9 or later. The `python3` that comes with macOS works; so does Homebrew's. Linux should
   work too but is untested. Windows is not supported yet: there the plugin does nothing, so it does no harm.
 - Claude Code, in the terminal or the VS Code extension.
-- The agent deck, plugged into the Mac with a USB-C cable. It runs from the cable; there is no battery.
+- An agent deck, plugged into the Mac with a USB-C cable.
 - **A deck whose USB goes through a WCH CH340 USB-serial chip needs WCH's driver on the Mac, once.** macOS has none
   for that chip, so without it no port appears and the bridge cannot see the deck. Install WCH's `CH34xVCPDriver.pkg`
-  and approve its system extension in System Settings → Privacy & Security. A deck on the ESP32-S3's own USB needs no
-  driver.
+  and approve its system extension in System Settings → Privacy & Security. A deck on its chip's own USB needs no
+  driver; the deck's own instructions say which it has.
 
 ## Set it up
 
@@ -39,8 +38,8 @@ On Claude Code 2.1.275 or later, one line does both:
 Then plug in the deck. The bridge starts by itself with the next thing Claude Code does, in the background with no
 window, and stays running across sessions. It finds the deck on its USB serial port — `/dev/cu.usbmodem*` for a
 board's own USB, `/dev/cu.wchusbserial*` for a WCH serial chip (from 0.2.19), `/dev/ttyACM*` on Linux — when that is
-the one such port plugged in; the deck leaves `Connecting...` within a few seconds and shows your
-sessions. Its log is `~/Library/Logs/agent-deck-bridge.log`.
+the one such port plugged in; the deck leaves `Connecting...` within a few seconds and shows your sessions. Its log
+is `~/Library/Logs/agent-deck-bridge.log`.
 
 - **Turn it off** with `/plugin disable alxvlabs-agent-deck@alxvlabs`, or remove it with `/plugin uninstall
   alxvlabs-agent-deck@alxvlabs`: the bridge notices within about ten seconds and stops.
@@ -114,31 +113,29 @@ whether the deck is attached; it works the same with the plugin, from a copy of 
 (`~/.claude/plugins/cache/alxvlabs/alxvlabs-agent-deck/<version>/`). With `install.py`'s hooks, the status line at the
 bottom of a terminal Claude Code session reads `deck | …` while the bridge runs and `deck off` while it does not.
 
-## Using it
+## What the bridge sends the deck
 
-- **Sessions and sub-agents** each get a page on the deck. A session is named as Claude Code titles it, as in VS
-  Code's session list; a sub-agent after its task. Turn the knob to move between pages. A finished sub-agent's page goes
-  when you send the session's next prompt (one still running stays); a session's goes when Claude Code ends it (`/exit` in a terminal).
-- **The line at the bottom of a page** is `895k Tokens` while an agent works, and its model and effort, `Opus 5.5 •
-  high`, when it is done or waiting. The tokens are the figure in Claude Code's agent map: a session's context, a
-  sub-agent's context with its last response. That is how big the conversation is, not what it has spent, and it
-  updates at each tool call rather than live.
-- **Permission requests** open on the deck by themselves, with the focus on Allow. Text too long for the deck is cut,
-  and its last line says to read the full text in Claude Code; you can still answer on the deck. Claude Code's own
-  prompt shows at the same time, and whichever you answer first settles it. Hold the knob to put a request aside and
-  answer it later.
-- **Questions Claude asks you** open on the deck too, each option a card. Press the knob to choose, then on Send.
-  Claude Code asks it in the terminal at the same time, and whichever you answer first settles it; hold the knob to
-  leave it to the terminal alone. This needs firmware from the
-  version that added questions; on older firmware they stay in Claude Code. With `install.py`, run it again to
-  update the hooks.
-- **Joining your Wi-Fi from the deck**: on the deck's Wi-Fi page, Connect asks the bridge, over the cable, for the
-  network your Mac is on. The bridge reads that network's saved password from your Keychain, so macOS asks for your
-  admin password first; Cancel there and the deck says so. The password goes to the deck on the cable and nowhere
-  else: the bridge keeps no copy and logs none.
-- **Plan usage** comes from Claude Code. The VS Code extension does not save the figures its panel shows, so the
-  bridge asks Claude Code for them when the deck connects and once an hour after (`claude -p /usage`, which asks
-  the model nothing). A terminal session updates them after every reply.
+How a deck shows each of these is the deck's own; its instructions describe its screens and controls.
+
+- **Sessions and sub-agents**, each with its state — working, waiting on you, done — and its name: a session as
+  Claude Code titles it, as in VS Code's session list; a sub-agent after its task. A finished sub-agent leaves when
+  you send the session's next prompt (one still running stays); a session leaves when Claude Code ends it (`/exit` in
+  a terminal).
+- **Tokens, model and effort** for each: the tokens are the figure in Claude Code's agent map — a session's context, a
+  sub-agent's context with its last response — so they say how big the conversation is, not what it has spent, and
+  they update at each tool call rather than live.
+- **Permission requests and the questions Claude asks you.** Claude Code's own prompt shows at the same time, and
+  whichever you answer first settles it; a request the deck does not answer within `--hold` seconds is left to
+  Claude Code alone. A deck can also put one aside, or leave a question to the terminal. With `install.py`, run it
+  again after an update so the hooks carry questions.
+- **Plan usage** — the five-hour and weekly shares and when each resets, and the limit that stopped a turn — from
+  Claude Code. The VS Code extension does not save the figures its panel shows, so the bridge asks Claude Code for
+  them when the deck connects and once an hour after (`claude -p /usage`, which asks the model nothing). A terminal
+  session updates them after every reply.
+- **Your Mac's Wi-Fi network, for a deck that joins it**: when the deck asks, over the cable, the bridge reads that
+  network's saved password from your Keychain, so macOS asks for your admin password first; cancel there and the deck
+  is told so. The password goes to the deck on the cable and nowhere else: the bridge keeps no copy and logs none.
+- **Which deck is active**, when more than one is paired: one at a time, the others on standby until you switch.
 
 ## When the bridge is not running
 
@@ -167,17 +164,16 @@ By hand it prints each update it sends the deck, and the deck's own log lines as
 | `--no-serial` | Run without the deck: print the updates only |
 | `--port PORT` | The local port the hooks reach the bridge on (`DECK_BRIDGE_PORT`, else 8737); Claude Code's hooks must see the same `DECK_BRIDGE_PORT` |
 
-## Flashing the deck while the bridge runs
+## Flashing a deck while the bridge runs
 
-The bridge keeps the deck's USB port open. A tool that needs the port — `idf.py flash`, `idf.py monitor`, a
-serial terminal — must ask it to let go first:
+The bridge keeps the deck's USB port open. A tool that needs the port — a flasher, a serial monitor, a serial
+terminal — must ask it to let go first:
 
 ```sh
 curl -s -X POST -d '{"seconds": 600}' http://127.0.0.1:8737/release
 ```
 
-`{"seconds": 0}` hands the port back early; otherwise the bridge takes it again when the time is up. The firmware
-repo's own build and test scripts do this themselves.
+`{"seconds": 0}` hands the port back early; otherwise the bridge takes it again when the time is up.
 
 ## Troubleshooting
 
@@ -189,17 +185,17 @@ repo's own build and test scripts do this themselves.
 | Requests never reach the deck | Claude Code is approving them itself, in auto mode or by a rule, so no permission prompt exists to send |
 | Usage on the deck lags VS Code's panel | It refreshes every 5 minutes while an agent works and 2 minutes after a turn; type `/usage` in any terminal `claude` session for fresh figures at once |
 | No context share on a VS Code session's page | The bridge does not know that model's window: run one terminal session on it, or pass `--context-window` |
-| `idf.py` cannot open the port | The bridge holds it: release it as above |
+| A flasher or monitor cannot open the port | The bridge holds it: release it as above |
 
 ## What it reads and sends
 
 - **Reads:** what Claude Code's hooks and status line tell it; Claude Code's transcripts under `~/.claude/projects`,
   for token counts, session titles, sub-agent names, and the usage limit — five-hour or weekly, and when it resets —
   that ended a turn; and `~/.claude.json`, of which it keeps only the saved usage figures.
-  When the deck's Connect asks: the Mac's saved Wi-Fi networks, and one network's password from the Keychain, after
+  When a deck asks to join Wi-Fi: the Mac's saved Wi-Fi networks, and one network's password from the Keychain, after
   macOS's admin prompt.
-- **Sends:** to the deck over the USB cable, and nowhere else. It listens on `127.0.0.1` only. The usage
-  refresh is Claude Code's own `/usage`, under your own login.
+- **Sends:** to the deck, over the USB cable or the paired Wi-Fi link, and nowhere else. It listens on `127.0.0.1`
+  only. The usage refresh is Claude Code's own `/usage`, under your own login.
 
 ## Files
 
@@ -222,10 +218,7 @@ python3 -m unittest discover -s .
 The tests replay recorded Claude Code sessions (`fixtures/`) into the updates the deck would get, with no deck and
 no Claude Code. To record one, start the bridge with `--record FILE`; `scrub.py` cleans a recording of ids, paths
 and text before it goes in `fixtures/`, and `replay.py` turns it into the expected updates. The design and the
-reasons behind it are in [DESIGN.md](DESIGN.md), the protocol both decks speak in its §10; each deck's side, what the
-records show and what it does with the link, in its firmware repo's AGENT_DECK §6 and §16 —
-[the knob's](https://github.com/alxv2016/claude-agent-deck/blob/main/docs/JC3636K718_AGENT_DECK.md) and
-[the Nextion deck's](https://github.com/alxv2016/nextion-agent-deck/blob/main/docs/ONX2424G013_AGENT_DECK.md).
+reasons behind it are in [DESIGN.md](DESIGN.md), the protocol every deck speaks in its §10.
 
 To try the plugin from a working copy, point Claude Code at the folder: `claude --plugin-dir .` — a bridge started
 that way is never seen installed, so stop it yourself afterwards. Raise `version` in `.claude-plugin/plugin.json`
