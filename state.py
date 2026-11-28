@@ -37,7 +37,8 @@ import os
 import re
 
 # The records' limits (DESIGN.md §10.2): the knob's; the Nextion deck cuts a question to 240 and an option to 96.
-NAME_CHARS = 40
+NAME_CHARS = 40  # An agent's name for a deck whose hello names no `name` (§10.3)
+MAX_NAME_CHARS = 120  # The most a hello's `name` is taken at, and the length a name is kept to (§10.3)
 DETAIL_CHARS = 64
 MODEL_CHARS = 24  # Characters, its • three bytes: inside kModelChars' 32 bytes
 KIND_CHARS = 24  # A sub-agent's type, as the deck shows it: inside kKindChars' 32 bytes
@@ -291,6 +292,7 @@ class Deck:
         self.shows_idle = True  # The attached deck takes "idle" and `active`: its hello's version says, and an old
                                 # deck would read "idle" as `Working`, and never make room for another agent (§3)
         self.body_bytes = BODY_BYTES  # The request body the attached deck takes: its hello's `body` says (§10.3)
+        self.name_chars = NAME_CHARS  # The agent's name the attached deck takes: its hello's `name` says (§10.3)
         self.next_agent, self.next_request = 1, 1
         self.rate_limits: dict = {}
         self.rate_limits_at = 0.0  # When they were measured: the newer of a status line and the usage cache wins
@@ -353,7 +355,7 @@ class Deck:
         session = self._session(sid, cwd, now)
         key = f"{sid}/{agent_id}"
         if key not in self.agents:
-            a = Agent(self._new_id(), session.id, fit(to_glass(agent_type or "agent"), NAME_CHARS), now)
+            a = Agent(self._new_id(), session.id, fit(to_glass(agent_type or "agent"), MAX_NAME_CHARS), now)
             a.kind = agent_type
             a.active = session.active
             a.set_state(WORKING, now)
@@ -388,6 +390,7 @@ class Deck:
 
     def _for_deck(self, a: Agent, now: float) -> dict:
         r = a.record(now)
+        r["name"] = fit(r["name"], self.name_chars)  # Kept to MAX_NAME_CHARS, sent at the deck's own length
         if not self.shows_idle:
             r.pop("active", None)
             r["state"] = DONE if r["state"] == IDLE else r["state"]
@@ -423,6 +426,13 @@ class Deck:
             if record is not None:
                 body, cut = cut_body(whole, self.body_bytes)
                 record["body"], record["cut"] = body, cut or cut_whole
+
+    def take_names(self, named) -> None:
+        """The agent's name the deck takes, from its hello's `name`: a whole number of characters, at most
+        MAX_NAME_CHARS; none, or not a positive whole number, NAME_CHARS (§10.3). The snapshot the hello brings carries
+        each name at the deck's length."""
+        size = named if isinstance(named, int) and not isinstance(named, bool) and named > 0 else NAME_CHARS
+        self.name_chars = min(size, MAX_NAME_CHARS)
 
     def _forget(self, rid: int) -> tuple | None:
         """Request `rid` gone from every table; what the requests table held, or None."""
@@ -666,7 +676,7 @@ class Deck:
         if isinstance(effort, dict) and effort.get("level"):
             a.effort = str(effort["level"])  # On a hook's input since Claude Code documents it there
         if h.get("session_title") and key == sid:
-            a.name = fit(to_glass(h["session_title"]), NAME_CHARS)  # As Claude Code titles the session
+            a.name = fit(to_glass(h["session_title"]), MAX_NAME_CHARS)  # As Claude Code titles the session
 
         prompt = str(h.get("prompt", "")).lstrip()
         if event == "SessionStart":
@@ -783,7 +793,7 @@ class Deck:
         if a is None:
             return []
         if s.get("session_name"):
-            a.name = fit(to_glass(s["session_name"]), NAME_CHARS)
+            a.name = fit(to_glass(s["session_name"]), MAX_NAME_CHARS)
         if cw.get("used_percentage") is not None:
             a.context_pct = percent(cw["used_percentage"])
             a.has_status = True
@@ -807,9 +817,9 @@ class Deck:
             # A refusal in the terminal, or Esc: the turn is over and no Stop or SubagentStop says so (DESIGN.md §3).
             return self._turn_over(f"{sid}/{agent}" if agent else sid, a, now) if t["interrupted"] >= a.began else []
         if t.get("description") and agent:
-            a.name = fit(to_glass(t["description"]), NAME_CHARS)  # As Claude Code's agent map titles it
+            a.name = fit(to_glass(t["description"]), MAX_NAME_CHARS)  # As Claude Code's agent map titles it
         if t.get("title") and not agent:
-            a.name = fit(to_glass(t["title"]), NAME_CHARS)  # As Claude Code's session list titles it
+            a.name = fit(to_glass(t["title"]), MAX_NAME_CHARS)  # As Claude Code's session list titles it
         if t.get("model"):
             a.model = model_name(t["model"])
         if t.get("effort"):

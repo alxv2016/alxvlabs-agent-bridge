@@ -456,6 +456,7 @@ class Bridge:
                 self.deck.asks_questions = version >= QUESTIONS_VERSION
                 self.deck.shows_idle = version >= IDLE_VERSION
                 self.deck.take_body(r.get("body"))  # Before the snapshot: held requests go at the deck's size
+                self.deck.take_names(r.get("name"))  # And every agent's name at the deck's length
                 self.name_deck(r, version, kind)
             if kind == USB:
                 self.cable_said(version)

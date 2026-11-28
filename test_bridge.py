@@ -39,6 +39,7 @@ import install  # noqa: E402
 import pairing  # noqa: E402
 import plugin_state  # noqa: E402
 from replay import load, replay  # noqa: E402
+import state  # noqa: E402
 from state import BODY_BYTES, GONE_S, MAX_BODY_BYTES, STALE_S, Deck, cut_body, kind_name, model_name, to_glass  # noqa: E402
 from transcripts import Transcripts  # noqa: E402
 from usage_cache import UsageCache  # noqa: E402
@@ -1412,6 +1413,25 @@ class Questions(unittest.TestCase):
         b.deck.feed("hook", h("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}), 2)
         short = b.deck.request_records[max(b.deck.request_records)]
         self.assertEqual((short["body"], short["cut"]), ("ls", False))
+
+    def test_the_decks_hello_says_how_long_a_name_it_takes(self):
+        sent = []
+        b = bridge.Bridge(None, io.StringIO())
+        b.link = type("L", (), {"send": lambda self, r: sent.append(r)})()
+        title = "Porting UI layer from claude-agent-deck to the reTerminal Sticky's e-paper glass"  # 81 characters
+        b.deck.feed("hook", h("SessionStart"), 1)
+        a = next(iter(b.deck.agents.values()))
+        a.name = state.fit(state.to_glass(title), state.MAX_NAME_CHARS)
+        b.on_record({"type": "hello", "version": 4})
+        name = [r for r in sent if r.get("type") == "agent"][-1]["name"]
+        self.assertEqual(name, title[:37] + "...")  # no `name`: the old 40, cut with dots
+        b.on_record({"type": "hello", "version": 5, "name": 120})
+        self.assertEqual([r for r in sent if r.get("type") == "agent"][-1]["name"], title)  # whole, at the deck's length
+        b.on_record({"type": "hello", "version": 5, "name": 10 ** 6})
+        self.assertEqual(b.deck.name_chars, state.MAX_NAME_CHARS)
+        for bad in (None, 0, -5, "120", True, 1.5):
+            b.on_record({"type": "hello", "version": 5, "name": bad})
+            self.assertEqual(b.deck.name_chars, state.NAME_CHARS)
 
     def test_the_worst_body_still_fits_the_decks_line(self):
         # Every byte escaped: a quote or backslash doubles, • (three bytes) goes as \u2022 (six); the line stays
