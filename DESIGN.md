@@ -578,8 +578,8 @@ answers, one that listens.
   rests, so it is heard once. It sends no `use`, `decision` or `answer`; a `use` that came would be passed over.
 - **Its records are short** (`for_listener()`): a `request` with `id`, `agent` and `tool`, no `body`; a `question` with
   `id`, `agent`, `part` and `tool`, no `question` or `options`; an `agent` with no `model`, `tokens` or `context_pct`.
-  So a line stays inside a deck that reads 511 characters. Names go at the active deck's length (§10.3): the bridge
-  keeps one set.
+  Names go at the length the listener's own hello names (§10.3), not the active deck's. So a line stays inside a
+  deck that reads 511 characters.
 - **On the cable it wins nothing.** The cable is the bridge's link from the moment the port opens, as ever (§10.6);
   a listener's hello gives the link back to the deck that had it — asked its hello, which brings it what came
   meanwhile — and the Wi-Fi decks are looked for again. With no deck that answers left, what was held goes back to

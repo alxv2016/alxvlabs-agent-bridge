@@ -69,6 +69,7 @@ import hook
 import net_link
 import pairing
 import plugin_state
+import state
 import wifi
 from browse import Browse, resolves
 from link import USB, WIFI, Link
@@ -108,15 +109,19 @@ NET_RESTART_ENV = "DECK_BRIDGE_NET_RESTART"  # When the bridge before restarted 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def for_listener(r: dict) -> dict:
+def for_listener(r: dict, name_chars: int = state.NAME_CHARS) -> dict:
     """A record as a listener gets it: a request or a question without its text, which a listener never shows, and an
-    agent without its model, tokens and context, so every line stays short (DESIGN.md §10.8)."""
+    agent without its model, tokens and context and with its name at the listener's own length, so every line stays
+    short (DESIGN.md §10.8)."""
     if r.get("type") == "request":
         return {k: r[k] for k in ("type", "id", "agent", "tool") if k in r}
     if r.get("type") == "question":
         return {k: r[k] for k in ("type", "id", "agent", "part", "tool") if k in r}
     if r.get("type") == "agent":
-        return {k: v for k, v in r.items() if k not in ("model", "tokens", "context_pct")}  # Never spoken
+        short = {k: v for k, v in r.items() if k not in ("model", "tokens", "context_pct")}  # Never spoken
+        if isinstance(short.get("name"), str):
+            short["name"] = state.fit(short["name"], name_chars)  # Not the active deck's length: the listener's own
+        return short
     return r
 
 
@@ -583,6 +588,9 @@ class Bridge:
         named = {f: r[f] for f in fields} if all(isinstance(r.get(f), str) and HELLO_FIELD.fullmatch(r[f])
                                                  for f in fields) else None
         deck_id = named["id"] if named else None
+        named_chars = r.get("name")
+        source.name_chars = min(named_chars, state.MAX_NAME_CHARS) if isinstance(named_chars, int) \
+            and not isinstance(named_chars, bool) and named_chars > 0 else state.NAME_CHARS
         with self.lock:
             self.listeners.add(source)
             if hasattr(source, "activate"):
@@ -606,7 +614,7 @@ class Bridge:
         with self.lock:
             source.send({"type": "listening"})  # The confirmation: a bridge before it sends `reset` straight away
             for rec in self.deck.snapshot(time.time()):
-                source.send(for_listener(rec))
+                source.send(for_listener(rec, source.name_chars))
 
     def give_back(self, source) -> tuple:
         """Under the lock: `source`, made the bridge's link as it opened, has no deck that answers — the link before it
@@ -1218,7 +1226,7 @@ class Bridge:
                 self.link.send(r)
             for other in list(self.listeners):  # Every record to each listener too, short (DESIGN.md §10.8)
                 if other is not self.link and other.connected:
-                    other.send(for_listener(r))
+                    other.send(for_listener(r, getattr(other, "name_chars", state.NAME_CHARS)))
         self.out.flush()
 
 

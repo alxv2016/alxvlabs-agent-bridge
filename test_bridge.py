@@ -3573,6 +3573,22 @@ class ListenOnly(unittest.TestCase):
         out = Deck().feed("hook", h("PermissionRequest", tool_name="AskUserQuestion", tool_input=TWO_QUESTIONS), 0)
         self.assertNotIn("question", [r["type"] for r in out])
 
+    def test_a_listener_gets_names_at_its_own_length_not_the_active_decks(self):
+        SeveralDecks.set_paired("s2aa", "s3aa")
+        b, _, nets = self.fakes("s3aa", "s2aa")
+        nets["s3aa"].open()
+        nets["s3aa"].on_record({"type": "hello", "version": 5, "id": "s3aa", "board": "jc3636k718", "link": "wifi",
+                                "name": 120})
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"])  # its hello names 40
+        b.take("hook", h("SessionStart"))
+        b.take("status", {"session_id": "s1", "session_name": "n" * 100})
+        b.take("hook", h("PreToolUse", tool_name="Bash", tool_input={"command": "ls"}))
+        whole = [r for r in nets["s3aa"].sent if r["type"] == "agent"][-1]
+        short = [r for r in nets["s2aa"].sent if r["type"] == "agent"][-1]
+        self.assertEqual(len(whole["name"]), 100)
+        self.assertEqual(short["name"], "n" * 37 + "...")
+
     def test_a_listeners_agent_records_carry_nothing_unspoken(self):
         self.assertEqual(bridge.for_listener({"type": "agent", "id": "a", "name": "n", "state": "working",
                                               "detail": "Question: x", "model": "Opus 5.5", "tokens": 9,
