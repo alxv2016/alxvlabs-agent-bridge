@@ -3522,6 +3522,57 @@ class ListenOnly(unittest.TestCase):
         cable.on_record({"type": "use"})
         self.assertIs(b.link, nets["s3aa"])
 
+    def test_a_listener_alone_hears_a_question_and_nothing_holds_it(self):
+        SeveralDecks.set_paired("s2aa")
+        b, _, nets = self.fakes("s2aa")
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"])
+        b.take("hook", h("SessionStart"))
+        made = b.take("hook", h("PermissionRequest", tool_name="AskUserQuestion", tool_input=TWO_QUESTIONS))
+        asked = next(r for r in nets["s2aa"].sent if r["type"] == "question")
+        self.assertEqual(set(asked), {"type", "id", "agent", "part", "tool"})
+        self.assertEqual(asked["part"], 0)
+        self.assertNotIn(asked["id"], b.deck.requests)  # held for nothing: the terminal asks alone
+        self.assertNotIn("listen_only", json.dumps(made))
+        self.assertEqual(b.hold(asked["id"], 0.05), None)
+        b.take("hook", h("PostToolUse", tool_name="AskUserQuestion"))
+        self.assertIn({"type": "close", "id": asked["id"], "reason": "answered_elsewhere"}, nets["s2aa"].sent)
+        self.assertEqual(b.deck.notices, {})
+
+    def test_a_question_no_deck_takes_goes_to_the_listener_alone(self):
+        SeveralDecks.set_paired("s2aa", "s3aa")
+        b, _, nets = self.fakes("s3aa", "s2aa")
+        nets["s3aa"].says = 1  # an answering deck that takes no questions
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"])
+        b.take("hook", h("SessionStart"))
+        b.take("hook", h("PermissionRequest", tool_name="AskUserQuestion", tool_input=TWO_QUESTIONS))
+        self.assertIn("question", self.types(nets["s2aa"]))
+        self.assertNotIn("question", self.types(nets["s3aa"]))
+        b.take("hook", h("Stop"))
+        self.assertNotIn("close", self.types(nets["s3aa"]))
+
+    def test_a_deck_that_takes_questions_gets_them_whole_and_the_listener_short(self):
+        SeveralDecks.set_paired("s2aa", "s3aa")
+        b, _, nets = self.fakes("s3aa", "s2aa")
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"])
+        b.take("hook", h("SessionStart"))
+        b.take("hook", h("PermissionRequest", tool_name="AskUserQuestion", tool_input=TWO_QUESTIONS))
+        whole = next(r for r in nets["s3aa"].sent if r["type"] == "question")
+        short = next(r for r in nets["s2aa"].sent if r["type"] == "question")
+        self.assertIn("options", whole)
+        self.assertEqual(short["id"], whole["id"])
+        self.assertEqual(b.deck.notices, {})  # one question, the one the deck answers
+
+    def test_with_no_listener_a_question_no_deck_takes_makes_nothing(self):
+        out = Deck().feed("hook", h("PermissionRequest", tool_name="AskUserQuestion", tool_input=TWO_QUESTIONS), 0)
+        self.assertNotIn("question", [r["type"] for r in out])
+
     def test_a_listeners_agent_records_carry_nothing_unspoken(self):
         self.assertEqual(bridge.for_listener({"type": "agent", "id": "a", "name": "n", "state": "working",
                                               "detail": "Question: x", "model": "Opus 5.5", "tokens": 9,

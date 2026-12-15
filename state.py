@@ -27,7 +27,7 @@ reset or the next prompt, a known window read as 100 % (DESIGN.md §3); absent o
 when something but `since_s` changed: the device counts `since_s` up itself from the record's arrival. "idle" and
 `active` go out only while `shows_idle` says the deck takes them; it gets "done" in their place. A question goes out
 only while `asks_questions` says the deck takes them, one part of its AskUserQuestion at a time, under one id
-(DESIGN.md §4).
+(DESIGN.md §4); while none does, a deck that only listens is told of it alone, `listen_only` (DESIGN.md §10.8).
 """
 
 from __future__ import annotations
@@ -286,6 +286,8 @@ class Deck:
         self.request_records: dict[int, dict] = {}       # request id -> its record, for a snapshot
         self.request_bodies: dict[int, tuple] = {}       # request id -> (its body to MAX_BODY_BYTES, cut there), for a hello
         self.asks: dict[int, Ask] = {}                   # request id -> the question it is
+        self.notices: dict[int, str] = {}                # question id -> agent key: a question told to listeners only
+        self.listen_questions = False  # A deck that only listens hears questions no deck takes (DESIGN.md §10.8)
         self.tool_uses: dict[tuple[str, str], str] = {}  # (agent key, tool) -> the id of its latest PreToolUse
         self.request_uses: dict[int, str] = {}           # request id -> the tool call it holds
         self.asks_questions = False  # The attached deck takes "question" records: its hello's version says (§4)
@@ -413,7 +415,13 @@ class Deck:
             ids = ids[:1]
         for rid in ids:
             self._forget(rid)
-        return [{"type": "close", "id": rid, "reason": reason} for rid in ids]
+        out = [{"type": "close", "id": rid, "reason": reason} for rid in ids]
+        if tool is None or tool in TERMINAL_ONLY:
+            told = [rid for rid, k in self.notices.items() if k == key]
+            for rid in told[:1] if tool is not None else told:
+                del self.notices[rid]
+                out.append({"type": "close", "id": rid, "reason": reason, "listen_only": True})
+        return out
 
     def take_body(self, named) -> None:
         """The request body the deck takes, from its hello's `body`: a whole number of bytes, at most
@@ -740,6 +748,17 @@ class Deck:
                 record = question_record(rid, a.id, questions, 0)
                 self.request_records[rid] = record
                 out.append(record)
+            elif questions and self.listen_questions:
+                # No deck takes it, so the terminal alone asks: a deck that only listens is told there is a question,
+                # held for nothing, closed as a request would be (DESIGN.md §10.8)
+                for gone in [r for r, k in self.notices.items() if k not in self.agents]:
+                    del self.notices[gone]
+                rid = self.next_request
+                self.next_request = self.next_request % 0xFFFFFFFF + 1
+                self.notices[rid] = key
+                out += self._changed(now)
+                whole = question_record(rid, a.id, questions, 0)
+                out.append({**{k: whole[k] for k in ("type", "id", "agent", "part", "tool")}, "listen_only": True})
         elif event == "PermissionRequest":
             tool = h.get("tool_name", "")
             whole, cut_whole = cut_body(request_body(tool, h.get("tool_input", {})), MAX_BODY_BYTES)

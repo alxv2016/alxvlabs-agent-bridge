@@ -1078,6 +1078,7 @@ class Bridge:
         made: list[dict] = []
         with self.lock:
             now = time.time()
+            self.deck.listen_questions = any(link.connected for link in self.listeners)
             inputs = [(kind, data)]
             if kind == "hook" and isinstance(data, dict):
                 read = [("transcript", t) for t in self.transcripts.observe(data)]
@@ -1210,9 +1211,10 @@ class Bridge:
         for r in records:
             if r["type"] == "close" and r["id"] in self.waiting:
                 self.waiting[r["id"]][0].set()  # Answered in the terminal: the hook goes back with no decision
+            only = r.pop("listen_only", False)  # A question no deck takes: for the listeners alone (DESIGN.md §10.8)
             if not self.quiet:
                 self.out.write(json.dumps(r) + "\n")
-            if self.link is not None:
+            if self.link is not None and not only:
                 self.link.send(r)
             for other in list(self.listeners):  # Every record to each listener too, short (DESIGN.md §10.8)
                 if other is not self.link and other.connected:
