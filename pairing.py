@@ -38,6 +38,9 @@ HEX64 = re.compile(r"[0-9a-f]{64}")
 # the Keychain holds the rest, by id.
 IDS_PATH = os.path.expanduser("~/Library/Application Support/alxvlabs-agent-deck/paired.json" if sys.platform == "darwin"
                               else "~/.local/state/alxvlabs-agent-deck/paired.json")
+# Which paired decks only listen (DESIGN.md §10.8): their ids only, beside paired.json, so a listener reached over Wi-Fi
+# is known as one before its hello, never chosen and never told `standby`.
+LISTENERS_PATH = os.path.join(os.path.dirname(IDS_PATH), "listeners.json")
 
 
 def new_key() -> str:
@@ -115,6 +118,39 @@ def remember(deck_id: str) -> None:
                 raise
         except OSError:
             pass  # The pairing is kept all the same: the cable brings the id again
+
+
+def listeners() -> list[str]:
+    """The ids of the paired decks that said they only listen; empty when none or the file is not one."""
+    try:
+        with open(LISTENERS_PATH, encoding="utf-8") as f:
+            ids = json.load(f)
+    except (OSError, ValueError):
+        return []
+    return [i for i in ids if isinstance(i, str) and DECK_ID.fullmatch(i)] if isinstance(ids, list) else []
+
+
+def mark_listener(deck_id: str, listening: bool) -> None:
+    """`deck_id` kept as a listener, or no longer one, as its hello says: written beside it and moved over it."""
+    with _IDS_LOCK:
+        before = listeners()
+        ids = sorted(set(before) | {deck_id}) if listening else [i for i in before if i != deck_id]
+        if ids == sorted(before):
+            return
+        folder = os.path.dirname(LISTENERS_PATH)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            fd, temp = tempfile.mkstemp(prefix=".listeners-", suffix=".json", dir=folder)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(ids, f)
+                os.replace(temp, LISTENERS_PATH)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.remove(temp)
+                raise
+        except OSError:
+            pass  # Its next hello says so again
 
 
 def load(deck_id: str, run=subprocess.run) -> dict | None:

@@ -86,8 +86,10 @@ QUESTIONS_VERSION = 2  # The deck's hello from which it takes "question" records
 IDLE_VERSION = 3       # And the state "idle" and `active`
 NAMED_VERSION = 4      # And names the deck: `id`, `board` and `link` (DESIGN.md §10.3)
 STANDBY_VERSION = 5    # And takes `standby` and sends `use`: one active deck of several (DESIGN.md §10.5)
+LISTEN_VERSION = 6     # And may say `listen`: a deck that announces and never answers (DESIGN.md §10.8)
 VISIT_S = 60.0  # A deck to be told `standby`, or whose TXT `use` counter moved, is looked for so long (DESIGN.md §10.7)
 HELLO_FIELD = re.compile(r"[a-z0-9-]{1,16}")  # A hello's names, as the deck sends them (deck_link.h kMaxHelloField)
+SILENT_S = 10.0  # A cable that says no hello this long after it opens has no deck that answers on it (DESIGN.md §10.8)
 PING_S = 2.0          # Both decks' kPingMs: a deck takes the bridge for gone after three missed (DESIGN.md §10.4)
 DEFAULT_HOLD_S = 570  # Under hook.py's 590 s wait on a request
 DEFAULT_REFRESH_S = 3600  # How often `/usage` freshens the plan's usage while the deck is attached — the developer's
@@ -104,6 +106,18 @@ NETWORK_LOST = "the bridge has lost its local network"
 NET_RESTART_COOLDOWN_S = 1800  # A bridge restarted for its lost local network does not restart again for it this soon
 NET_RESTART_ENV = "DECK_BRIDGE_NET_RESTART"  # When the bridge before restarted for it, in seconds since the epoch
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def for_listener(r: dict) -> dict:
+    """A record as a listener gets it: a request or a question without its text, which a listener never shows, and an
+    agent without its model, tokens and context, so every line stays short (DESIGN.md §10.8)."""
+    if r.get("type") == "request":
+        return {k: r[k] for k in ("type", "id", "agent", "tool") if k in r}
+    if r.get("type") == "question":
+        return {k: r[k] for k in ("type", "id", "agent", "part", "tool") if k in r}
+    if r.get("type") == "agent":
+        return {k: v for k, v in r.items() if k not in ("model", "tokens", "context_pct")}  # Never spoken
+    return r
 
 
 def peer_gone(sock: socket.socket) -> bool:
@@ -223,6 +237,10 @@ class Bridge:
         self.chosen: str | None = None  # The paired deck to be active: the cable's, the last to send `use`, or the pick
         self.cable_id: str | None = None  # The deck the cable's hello named, while the cable is open
         self.cable_known = False  # The cable's hello read: its deck named, or an older one with no Wi-Fi
+        self.cable_link = None  # The cable's link, once it has opened
+        self.cable_opened_at = 0.0  # When it last opened
+        self.cable_heard = False  # A hello read on it since it opened, a listener's included
+        self.cable_silent = False  # No hello SILENT_S after it opened: no deck that answers on it (§10.8)
         self.before_cable: str | None = None  # The deck chosen as the cable opened, to be told `standby`
         self.on_standby: set[str] = set()  # The decks told `standby` and not active since
         self.present: set[str] = set()  # The paired decks the browse sees on the network
@@ -237,6 +255,12 @@ class Bridge:
         self.may_restart = False  # main sets it: started by the plugin, and not restarted for this lately
         self.restarted_at: float | None = None  # When the bridge before this one restarted for it, from NET_RESTART_ENV
         self.restart_wanted = False  # The ticker restarts the bridge once no request is held
+        # Decks that only listen (DESIGN.md §10.8) ----------------------------------------------------------------------
+        self.listeners: set = set()  # The links whose deck said `listen` in its hello: sent every record, held nothing
+        self.listener_ids = pairing.listeners  # The paired decks known to listen; a fake in the tests
+        self.cable_listener: str | None = None  # The listener on the cable, by id ("" unnamed), while it is there
+        self.cable_names: dict | None = None  # The names the cable's last hello gave, listener or not: whom to pair
+        self.before_link: Link | None = None  # The bridge's link as the cable opened: given back if a listener is there
 
     # The deck on the cable --------------------------------------------------------------------------------------
 
@@ -258,8 +282,14 @@ class Bridge:
         link.on_lost = functools.partial(self.on_lost, source=link)
 
     def cable_open(self) -> bool:
-        """Whether a cable link has the deck."""
-        return any(getattr(link, "kind", "") == USB and link.connected for link in self.links)
+        """Whether a cable link has a deck that answers: a listener on the cable wins nothing, nor a cable that said no
+        hello SILENT_S after it opened (DESIGN.md §10.8)."""
+        return not self.cable_silent and any(getattr(link, "kind", "") == USB and link.connected
+                                             and link not in self.listeners for link in self.links)
+
+    def attached(self) -> bool:
+        """Whether any deck hears the bridge — the active one or a listener: the plan's usage is kept fresh for either."""
+        return self.device_ready() or any(link.connected for link in list(self.listeners))
 
     def cable_has(self, link) -> bool:
         """Whether the deck on the cable may be `link`'s: the cable open, and its hello not yet read, or naming that
@@ -298,7 +328,8 @@ class Bridge:
     def pick(self) -> str | None:
         """The deck to make active with none chosen: the most recently used paired deck the browse sees, else the most
         recently used paired deck (DESIGN.md §10.6)."""
-        ids = self.paired()
+        listening = set(self.listener_ids())
+        ids = [i for i in self.paired() if i not in listening]  # A listener is never the active deck
         seen = [i for i in ids if i in self.present]
         return (seen or ids or [None])[-1]
 
@@ -310,6 +341,8 @@ class Bridge:
             return True
         if deck_id not in self.paired():
             return False  # Its pairing gone from paired.json: its link idles
+        if deck_id in self.listener_ids():
+            return deck_id != self.cable_listener  # Always looked for, but not while it listens on the cable
         with self.lock:
             if self.visits.get(deck_id, 0.0) > time.monotonic():
                 return True
@@ -322,14 +355,16 @@ class Bridge:
         deck_id = getattr(link, "deck_id", None)
         if deck_id is None:
             return True
+        if deck_id in self.listener_ids():
+            return False
         return not self.cable_open() and self.chosen in (None, deck_id)
 
     def visit(self, deck_id: str | None, any_version: bool = False) -> None:
         """`deck_id` looked for, to be told `standby` — or to take the `use` its TXT announced. A deck whose last hello
         was older than version 5 is not looked for to be told: it never takes `standby`."""
         link = self.link_of(deck_id)
-        if link is None or link.connected:
-            return
+        if link is None or link.connected or deck_id in self.listener_ids():
+            return  # A listener is never told `standby`: its link looks for it anyway
         with self.lock:
             if not any_version and self.versions.get(deck_id, STANDBY_VERSION) < STANDBY_VERSION:
                 return
@@ -349,6 +384,8 @@ class Bridge:
         """`link`'s deck is not the active one: `standby`, its session dropped STANDBY_KEEP_S on — or, older than
         version 5, the session dropped at once, as it never takes `standby` (DESIGN.md §10.5)."""
         deck_id = getattr(link, "deck_id", None)
+        if link in self.listeners or (deck_id is not None and deck_id in self.listener_ids()):
+            return  # A listener is never told `standby` and never dropped for it (DESIGN.md §10.8)
         if not getattr(link, "version", 0):
             # Its hello not yet read this session: it is told at its hello, which finds it not the active deck.
             if hasattr(link, "keep_for"):
@@ -379,6 +416,9 @@ class Bridge:
                     source.pause(True)  # Opened as the cable did: the cable wins, and this one stands down
                 return
             deck_id = getattr(source, "deck_id", None)
+            if deck_id is not None and deck_id in self.listener_ids():
+                source.send({"type": "hello"})  # A listener: its hello brings `listening` and the snapshot
+                return
             with self.lock:  # The check and the switch as one: two sessions opening at once make one active
                 if not self.leads(source):
                     # Another deck is active: this one is asked its hello, which says whether it takes `standby`; it
@@ -389,6 +429,7 @@ class Bridge:
                     source.send({"type": "hello"})
                     return
                 old, self.link = self.link, source
+                self.before_link = old  # Given back if this deck says it only listens
                 picked = self.chosen is None and deck_id is not None
                 if deck_id is not None:
                     self.chosen = deck_id
@@ -404,8 +445,12 @@ class Bridge:
             return
         with self.lock:
             self.before_cable = self.chosen
+            if self.link is not source:
+                self.before_link = self.link  # Given back if the cable's deck says it only listens
             self.link = source
             self.cable_id, self.cable_known = None, False
+            self.cable_link, self.cable_opened_at = source, time.time()
+            self.cable_heard = self.cable_silent = False
         for other in self.links:
             # A Wi-Fi session up to a deck named stays until the cable's hello says whose deck it has: ended only if it
             # is that deck's; another's is switched to `standby` (`cable_said`), not dropped and reached again.
@@ -428,6 +473,27 @@ class Bridge:
             deck_id = getattr(source, "deck_id", None)
             if source is not None:
                 source.version = version
+            was_silent = False
+            if kind == USB:
+                with self.lock:
+                    was_silent, self.cable_silent, self.cable_heard = self.cable_silent, False, True
+            if source is not None and version >= LISTEN_VERSION and r.get("listen") is True:
+                self.listen_hello(r, version, source)
+                return
+            if was_silent:
+                # A deck that answers on the cable after all: the Wi-Fi links stand down as they did at its open
+                with self.lock:
+                    if self.link is not source:
+                        self.before_link = self.link
+                for other in self.links:
+                    if other is not source and hasattr(other, "pause") \
+                            and not (other.connected and getattr(other, "deck_id", None) is not None):
+                        other.pause(True)
+            if source in self.listeners:  # It listened before and answers now: a deck like any other
+                with self.lock:
+                    self.listeners.discard(source)
+                if deck_id is not None:
+                    pairing.mark_listener(deck_id, False)
             if deck_id is not None:
                 with self.lock:
                     self.versions[deck_id] = version
@@ -508,6 +574,85 @@ class Bridge:
             self.visits.pop(named["id"], None)
             self.on_standby.discard(named["id"])
 
+    def listen_hello(self, r: dict, version: int, source) -> None:
+        """A deck that only listens said hello (DESIGN.md §10.8): `listening`, then the snapshot, and every record from
+        then on — but nothing is held for it, it is never the active deck and never told `standby`. On the cable it
+        wins nothing: the link the bridge had before the cable opened is its link again, and the Wi-Fi links let loose."""
+        kind = getattr(source, "kind", "")
+        fields = ("id", "board", "link")
+        named = {f: r[f] for f in fields} if all(isinstance(r.get(f), str) and HELLO_FIELD.fullmatch(r[f])
+                                                 for f in fields) else None
+        deck_id = named["id"] if named else None
+        with self.lock:
+            self.listeners.add(source)
+            if hasattr(source, "activate"):
+                source.activate()  # Reached as a deck to be told `standby` before its hello said otherwise: kept
+            if kind == USB:
+                self.cable_names = named
+                self.cable_listener = deck_id or ""
+                self.cable_id, self.cable_known = None, False
+            if deck_id is not None and self.chosen == deck_id:
+                self.chosen = None  # Taken for the active deck as it opened: it never is
+            given = self.give_back(source)
+        if deck_id is not None:
+            pairing.mark_listener(deck_id, True)
+            if kind == USB and deck_id not in self.paired() and pairing.load(deck_id, run=self.pairing_run):
+                pairing.remember(deck_id)  # Paired before: its Wi-Fi link looks for it once the cable goes
+        said = f"{named['board']} {named['id']} on {named['link']}" if named else "its names unreadable"
+        print(f"bridge: a deck that only listens says hello {version}, {said}", file=sys.stderr)
+        self.after_give_back(source, given)
+        if self.refresh is not None:
+            self.refresh.ask()
+        with self.lock:
+            source.send({"type": "listening"})  # The confirmation: a bridge before it sends `reset` straight away
+            for rec in self.deck.snapshot(time.time()):
+                source.send(for_listener(rec))
+
+    def give_back(self, source) -> tuple:
+        """Under the lock: `source`, made the bridge's link as it opened, has no deck that answers — the link before it
+        is the link again, or none. What is held goes back to the terminal when no deck is left to answer it."""
+        if self.link is not source:
+            return False, None, 0, []
+        before = self.before_link
+        self.link = before if before is not None and before not in self.listeners else None
+        back = self.link if self.link is not None and self.link.connected else None
+        count, held = 0, []
+        if back is None and self.waiting:
+            self.lost_count += 1  # Held while it looked like a deck that answers: nothing can answer them now
+            count, held = self.lost_count, list(self.waiting)
+        return True, back, count, held
+
+    def after_give_back(self, source, given: tuple) -> None:
+        """Outside the lock, after give_back: the Wi-Fi decks looked for again when the cable has none that answers, the
+        link given back asked its hello, or what was held let go."""
+        gave_back, back, count, held = given
+        if getattr(source, "kind", "") == USB:
+            for other in self.net_links():
+                if hasattr(other, "pause"):
+                    other.pause(False)  # The cable has no deck that answers: the Wi-Fi decks are looked for again
+        if back is not None:
+            back.send({"type": "hello"})  # Its hello brings the snapshot: what came while the cable had the link
+        elif held:
+            self.let_go(count, held)
+        if gave_back and back is None:
+            for other in self.net_links():
+                if other is not source and hasattr(other, "poke"):
+                    other.poke()  # The deck that answers, if any, is looked for now
+
+    def check_cable(self, now: float) -> None:
+        """A cable open SILENT_S with no hello has no deck that answers — a board whose deck is off, or no deck at all:
+        it gives the link back as a listener's hello would, so it holds nothing and stands no Wi-Fi deck down. A hello
+        later takes the cable again (DESIGN.md §10.8)."""
+        with self.lock:
+            cable = self.cable_link
+            if cable is None or not cable.connected or self.cable_heard or self.cable_silent \
+                    or cable in self.listeners or now - self.cable_opened_at < SILENT_S:
+                return
+            self.cable_silent = True
+            given = self.give_back(cable)
+        print(f"bridge: no hello on the cable in {SILENT_S:.0f} s: no deck that answers on it", file=sys.stderr)
+        self.after_give_back(cable, given)
+
     def cable_said(self, version: int) -> None:
         """The cable's hello read: which deck it has. Its deck's Wi-Fi session ends; the Wi-Fi links of the other decks
         are let loose, a session up to one kept and told `standby` — not dropped and reached again — and the decks that
@@ -535,8 +680,8 @@ class Bridge:
         """A deck's `use`: make it the active deck. Taken from the cable or an authenticated Wi-Fi session only; it
         never pairs and never reads the Keychain. The cable wins; a switch is not a loss — what is held stays held, the
         deck chosen gets the bridge's hello, and its hello the snapshot (DESIGN.md §10.6)."""
-        if source is None or not source.connected:
-            return
+        if source is None or not source.connected or source in self.listeners:
+            return  # A deck that only listens is never the active deck, whatever it sends (DESIGN.md §10.8)
         if getattr(source, "kind", "") == USB:
             with self.lock:
                 self.link = source
@@ -583,7 +728,21 @@ class Bridge:
         """The deck gone — unplugged, reset, or the port lent out. On the cable nothing will answer what is held, so
         it goes back at once; on a link with a grace it is kept that long for the deck to come back (DESIGN.md
         §10.6). The cable going with the chosen deck's Wi-Fi session still up makes that session the link again, what
-        is held kept. A link the deck was not on going changes nothing."""
+        is held kept. A link the deck was not on going changes nothing, nor does a listener going (§10.8)."""
+        if source is not None and source in self.listeners:
+            with self.lock:
+                self.listeners.discard(source)
+                if getattr(source, "kind", "") == USB:
+                    self.cable_listener, self.cable_names = None, None
+                    deck_id = None
+                else:
+                    deck_id = getattr(source, "deck_id", None)
+            print("bridge: a deck that only listens went" + (f": {deck_id}" if deck_id else ""), file=sys.stderr)
+            if getattr(source, "kind", "") == USB:
+                for other in self.net_links():
+                    if hasattr(other, "poke"):
+                        other.poke()  # Its Wi-Fi link may look for it now
+            return
         if source is not None and self.link is not None and source is not self.link:
             deck_id = getattr(source, "deck_id", None)
             with self.lock:
@@ -746,7 +905,7 @@ class Bridge:
         deck_id, host, port, fingerprint = r.get("id"), r.get("host"), r.get("port"), r.get("fingerprint")
         with self.wifi_lock:
             key = self.pair_key
-        named = self.named or {}
+        named = self.cable_names or self.named or {}
         if key is None or not isinstance(deck_id, str) or deck_id != named.get("id"):
             return  # A deck that rejoined by itself, or not the one on the cable: nothing to pair
         record = {"key": key, "fingerprint": fingerprint, "host": host, "port": port}
@@ -762,10 +921,11 @@ class Bridge:
             self.wifi_send({"type": "wifi_paired"})  # The deck's page leaves its bridge step
             print(f"bridge: paired with the deck {deck_id} at {host}:{port}, certificate {fingerprint[:16]}…",
                   file=sys.stderr)
-            with self.lock:
-                self.chosen = deck_id  # The deck in hand: the one reached once the cable goes (DESIGN.md §10.6)
-                self.visits.pop(deck_id, None)
-                self.on_standby.discard(deck_id)
+            if deck_id not in self.listener_ids():  # A listener is never the active deck (DESIGN.md §10.8)
+                with self.lock:
+                    self.chosen = deck_id  # The deck in hand: the one reached once the cable goes (DESIGN.md §10.6)
+                    self.visits.pop(deck_id, None)
+                    self.on_standby.discard(deck_id)
             pairing.remember(deck_id)  # `store()` did too; last whatever came between
             self.ensure_links()
             link = self.link_of(deck_id)
@@ -778,8 +938,9 @@ class Bridge:
         """A Wi-Fi record to the deck on the cable alone, while it is attached: never printed, never recorded, and
         never on Wi-Fi — the password and the shared key go on the cable only (DESIGN.md §9). The cable gone, the
         record is dropped, and only its type said."""
-        link = self.link
-        if link is not None and link.connected and getattr(link, "kind", "") == USB:
+        # The cable's deck, whether it answers or only listens: a listener pairs over the cable too (DESIGN.md §10.8)
+        link = next((other for other in self.links if getattr(other, "kind", "") == USB and other.connected), None)
+        if link is not None:
             link.send(record)
         else:
             print(f"bridge: the deck left the cable: its {record.get('type')} record dropped", file=sys.stderr)
@@ -893,11 +1054,18 @@ class Bridge:
                 "active": {"id": active, "link": link.kind if ready else None, "connected": ready}
                 if active is not None or ready else None,
                 "standby": sorted(standby, key=lambda d: d["id"]),
+                "listeners": sorted(({"id": getattr(other, "deck_id", None) or (self.cable_listener or None),
+                                      "link": getattr(other, "kind", None), "connected": other.connected}
+                                     for other in list(self.listeners)),
+                                    key=lambda d: (d["link"] or "", d["id"] or "")),
                 "network_blocked": dict(self.network_lost) if self.network_lost is not None else None}
 
     def ping(self) -> None:
         if self.link is not None:
             self.link.send({"type": "ping"})
+        for other in list(self.listeners):
+            if other is not self.link and other.connected:
+                other.send({"type": "ping"})
 
     def keep(self, now: float, kind: str, data: dict) -> None:
         """An input into the recording, so it replays with no transcript on disk."""
@@ -1027,6 +1195,7 @@ class Bridge:
         if cached:
             self.take("usage-cache", cached)
         self.watch_transcripts()
+        self.check_cable(time.time())
         with self.lock:
             now = time.time()
             self.emit(self.deck.tick(now))
@@ -1045,6 +1214,9 @@ class Bridge:
                 self.out.write(json.dumps(r) + "\n")
             if self.link is not None:
                 self.link.send(r)
+            for other in list(self.listeners):  # Every record to each listener too, short (DESIGN.md §10.8)
+                if other is not self.link and other.connected:
+                    other.send(for_listener(r))
         self.out.flush()
 
 
@@ -1175,7 +1347,7 @@ def main() -> int:
         if browse.start():
             bridge.browse = browse
         if not args.no_usage_cache:
-            refresh = UsageRefresh(args.refresh_usage, bridge.device_ready, busy=bridge.busy,
+            refresh = UsageRefresh(args.refresh_usage, bridge.attached, busy=bridge.busy,
                                    log=lambda line: print(f"bridge: {line}", file=sys.stderr))
             if refresh.start():
                 bridge.refresh = refresh

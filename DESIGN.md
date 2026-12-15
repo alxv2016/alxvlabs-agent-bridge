@@ -73,7 +73,7 @@ flowchart LR
 | `replay.py`, `scrub.py` | Play a recording into records, or check them against a file — `--context-window N` as the bridge was run; clean a recording for the repo — ids, paths and free text replaced, the shape and timing kept |
 | `test_bridge.py`, `fixtures/` | Every `<name>.inputs.jsonl` replayed into its `<name>.records.jsonl`, the rules one by one, the installer, `hook.py` through a running bridge, the plugin's state and its manifests |
 | `wifi.py` | What the deck's Connect asks macOS (§9): the Wi-Fi device (`networksetup -listallhardwareports`), the networks the Mac has saved on it (`networksetup -listpreferredwirelessnetworks`), the deck's scan crossed with them, and one network's password (`security find-generic-password`), each command run as an argument list with its absolute path, never through a shell |
-| `pairing.py` | Each deck's pairing for the link over Wi-Fi (§9): a login-Keychain item per deck — service `alxvlabs-agent-deck`, account the deck's `id` — holding the shared key the bridge made for it, its host, port, address and the SHA-256 of its certificate; written through `security -i` on stdin with its data as hex, so the key is never in a process's arguments, and read back with `find-generic-password -w`, the item being the bridge's own, so with no prompt; the paired decks' ids, nothing secret, in `~/Library/Application Support/alxvlabs-agent-deck/paired.json`, the one used most recently last (`remember()`, on a deck's `use` and on its hello on the cable), written beside it and moved over it (`os.replace`) so a reader never sees half of it, so the bridge knows whom to look for with no deck on the cable — a deck saying hello on the cable whose pairing the Keychain already holds is added |
+| `pairing.py` | Each deck's pairing for the link over Wi-Fi (§9): a login-Keychain item per deck — service `alxvlabs-agent-deck`, account the deck's `id` — holding the shared key the bridge made for it, its host, port, address and the SHA-256 of its certificate; written through `security -i` on stdin with its data as hex, so the key is never in a process's arguments, and read back with `find-generic-password -w`, the item being the bridge's own, so with no prompt; the paired decks' ids, nothing secret, in `~/Library/Application Support/alxvlabs-agent-deck/paired.json`, the one used most recently last (`remember()`, on a deck's `use` and on its hello on the cable), written beside it and moved over it (`os.replace`) so a reader never sees half of it, so the bridge knows whom to look for with no deck on the cable — a deck saying hello on the cable whose pairing the Keychain already holds is added; and the ids of the decks that only listen (§10.8), nothing secret either, in `listeners.json` beside it, written the same way (`mark_listener()`), so a listener's Wi-Fi link is known for one before its hello |
 | `net_link.py` | The link over Wi-Fi to one paired deck (`deck_id`), a `Link` with a grace of 15 s (`GRACE_S`), one for each deck paired: the deck found by its host — its address when the name does not resolve — TLS with its certificate's SHA-256 compared with the one pinned (no CA trusted), the deck's challenge answered with the HMAC-SHA256 of its nonce under the shared key, then the `@deck` lines read and written on one thread, as an SSL socket is no place for two. It reads its deck's pairing once — again only after the deck served another certificate or refused the answer, or a new pairing (`forget()`) — and looks for its deck only while the bridge wants it (`wanted`), and a deck wanted but not there, or a session lost, is tried again every 5 s (`RETRY_S`). It stands down while the cable has its deck (`cable_has_deck`): the cable wins — its session ends only when the cable's hello names that deck, or names none readably; a session up to another deck is kept and switched to `standby` (§10.6); let loose by the cable going, it waits 2 s (`SETTLE_S`) first, as a cable plugged in can open, close and open again within about 100 ms. A deck not active is sent `standby` (`stand_by()`) and its session dropped 30 s on (`STANDBY_KEEP_S`, §10.6). A deck wanted and missed only as an unreachable host (`EHOSTUNREACH`, `ENETUNREACH`, `EHOSTDOWN`) or an unresolved name for 150 s (`BLOCKED_S`) asks the bridge whether the deck is there all the same (`on_blocked`, the bridge's `unreached()`), once each 150 s; any other miss — refused, timed out, another certificate — ends the run; once the bridge says its local network is lost, each miss is no longer logged (§10.6). Its log says why each session ended |
 | `browse.py` | The paired decks on the network (§10.7): `/usr/bin/dns-sd -B _agentdeck._tcp` for the instances, and one `dns-sd -L` per paired deck seen for its TXT record's `use=<n>`, each a subprocess read on a thread of its own; browsed again 30 s after `dns-sd` ends (`RESTART_S`). With no `dns-sd` it does not start, and the bridge reaches its decks with no hint. `stop()`, at exit and on SIGTERM, ends every child, and none starts after it. `resolves()`: one `dns-sd -G v4 agentdeck-<id>.local`, its address within 3 s (`RESOLVE_S`) or none, the child ended either way — the bridge's check for a lost local network (§10.6) |
 | `plugin_state.py` | Whether the plugin is installed and switched on, from Claude Code's own files: `~/.claude/plugins/installed_plugins.json` and the `enabledPlugins` of each install's scope (§5) |
@@ -265,6 +265,7 @@ driver — but the bridge does not yet. Until it does, the plugin's hooks never 
 | A usage limit through the bridge: `StopFailure`'s input with `error` `rate_limit` is read from the docs `[CC]`, the transcript's line from real transcripts `[R]`; neither recorded through the bridge together, so how long after the hook the line is flushed, whether a sub-agent's turn fires its own `StopFailure` with `agent_id`, and whether `rate_limit` also comes for a 429 that is no usage limit — which would leave `limit` `unknown` until the next prompt, there being no line to name a window — are unknown `[?]`. Other `rateLimitType` values, such as a per-model weekly limit, are not read | Open `[?]` | One turn run into a usage limit with `--record` |
 | Several decks, protocol version 5 (§10.6, §10.7): `standby` and `use`, the standby session dropped after `STANDBY_KEEP_S`, and the TXT `use=<n>` counter read through a long-running `dns-sd -L` are tested against stand-in decks and canned `dns-sd` output only; `dns-sd -B`'s lines are as seen `[MAC]` 2026-11-17, and a resolve of a deck with no TXT prints none. That `dns-sd -L` reports a TXT change while it runs, and the version-5 firmware's side, are unseen `[?]` | Open `[?]` | Two version-5 decks paired, one switched to the other by its Connect with a session up and with none |
 | A lost local network (§10.6): seen once `[MAC]` 2026-11-19 — a bridge started by an update's restart reached the deck c1a0 over Wi-Fi, then hours later got only `No route to host` and unresolved `.local` names while Terminal pinged the deck, connected to its port 8443 and resolved it with `dns-sd -G`; a bridge started by a hook reached it at once. Its cause, whether a bridge restarted by the old one gets the network back — it carries the old one's Local Network permission — and whether a blocked bridge's own `dns-sd -G` still finds the deck, are unseen; the detection and the restart are tested against stand-ins only `[?]` | Open `[?]` | The next lost network: the log's `has lost its local network` line, then whether the restarted bridge says `reached over Wi-Fi` or the same line with `not again` |
+| Decks that only listen, version 6 (§10.8): the hello's `listen`, `listening`, the short records, the cable given back at a listener's hello or after `SILENT_S`, and a listener kept on Wi-Fi beside an active deck are tested in `test_bridge.py` against fakes, not yet walked with a deck | Open `[?]` | The BYTE-90 Series 2's deck built, then one session with it listening beside an active deck, on the cable and on Wi-Fi |
 | The plugin end to end: installed from the GitHub marketplace, the bridge started by a hook, stopped by a disable and by an uninstall | Open `[?]` | One install from `alxv2016/alxvlabs-agent-bridge` with the deck attached |
 
 ---
@@ -372,6 +373,7 @@ does with these lines, and its §6 what a record shows on the glass; the code he
 | Record | Fields | Does |
 | --- | --- | --- |
 | `hello` | — | Asks the deck for its hello, as a link opens and when the link in use changes (§10.4) |
+| `listening` | — | "You only listen", to a deck whose hello said `listen` (§10.8), right after that hello and before the snapshot's `reset`; a deck that gets `reset` with no `listening` before it knows the bridge is older than version 6 |
 | `reset` | — | Everything on the deck forgotten; the snapshot follows: sessions, sub-agents, the usage, open requests and questions |
 | `agent` | `id`, `parent` (0 for a session), `name` (the deck's hello `name` in characters, else 40), `state` (`working`, `needs_you`, `done`, `idle`), `since_s`, `detail` (64), `context_pct`, `tokens`, `model` (24), `kind` (24) on a sub-agent — its type as its agent map names it, humanized for the glass (`doc-reviewer` "Doc reviewer", a plugin's namespace dropped; `kind_name`), its `name` being its task's description — absent on a session, `active` false for an agent of a previous chat, and `limit` (`five_hour`, `seven_day`, `unknown`) on an agent whose turn a usage limit ended, absent otherwise | A page added or changed — sent only when something but `since_s` changed, the deck counting it up itself (§4). `idle` and `active` go only to a deck of `version` 3 or later; an older one gets `done`. `limit` is on the record that first says `done`, or `idle`, for that turn; `unknown` until the transcript names the window, then that window; gone once the agent works again (§3) |
 | `remove` | `id` | A page gone |
@@ -380,7 +382,7 @@ does with these lines, and its §6 what a record shows on the glass; the code he
 | `question` | `id`, `agent`, `part`, `tool`, `question` (400), `options` (1 to 4 strings, 400 each), `multi` | One part of an `AskUserQuestion`, all parts under one `id` — only to a deck of `version` 2 or later (§4). The knob shows 400 whole; the Nextion deck cuts a question to 240 and an option to 96 (its AGENT_DECK §6) |
 | `close` | `id`, `reason` (`answered_elsewhere`, `timed_out`) | A request or question settled elsewhere, or past its hold |
 | `ack` | `id`, and `part` for a question's | An answer reached the bridge, so the deck stops sending it |
-| `ping` | — | Every 2 s (`PING_S`) to the active deck |
+| `ping` | — | Every 2 s (`PING_S`) to the active deck, and to every deck that only listens (§10.8) |
 | `standby` | — | "You are not the active deck" (§10.6), only to a deck of `version` 5 or later: the deck clears its agents and usage, shows its standby page and raises no cues, until a snapshot's `reset`. Sent right after the deck's hello on a session that is not the active deck's, and nothing else is; on a switch away; and in answer to a `use` the cable refuses |
 | `wifi_choose`, `wifi`, `wifi_paired`, `wifi_error` | §9 | The Wi-Fi join, on the cable only |
 
@@ -388,7 +390,7 @@ does with these lines, and its §6 what a record shows on the glass; the code he
 
 | Record | Fields | Does |
 | --- | --- | --- |
-| `hello` | `version`, and from 4 `id`, `board`, `link`; `body` and `name` from any version | What the deck takes (§10.5) and, from 4, which deck it is: `id` its Wi-Fi MAC's last two bytes in hex, `board` (`jc3636k718`), `link` (`usb`, `wifi`, or `mock` inside the firmware) — each 1 to 16 of `a`–`z`, `0`–`9` and `-`, so the line needs no escaping; a name breaking that names nothing, its version still counting. `body`, the bytes of a request's body the deck takes (the BYTE-90 deck 16384), is taken up to 16 KB; absent or not a positive whole number, 2048. Requests already held are cut again to it. `name`, the characters of an agent's name the deck takes (the reTerminal Sticky deck 120), is taken up to 120; absent or not a positive whole number, 40 — a longer name is cut there, ending in `...`. The bridge keeps each name to 120 and sends it at the deck's length, so the snapshot the hello brings carries every name at it. The bridge answers it with the snapshot |
+| `hello` | `version`, and from 4 `id`, `board`, `link`; `body` and `name` from any version | What the deck takes (§10.5) and, from 4, which deck it is: `id` its Wi-Fi MAC's last two bytes in hex, `board` (`jc3636k718`), `link` (`usb`, `wifi`, or `mock` inside the firmware) — each 1 to 16 of `a`–`z`, `0`–`9` and `-`, so the line needs no escaping; a name breaking that names nothing, its version still counting. `body`, the bytes of a request's body the deck takes (the BYTE-90 deck 16384), is taken up to 16 KB; absent or not a positive whole number, 2048. Requests already held are cut again to it. `name`, the characters of an agent's name the deck takes (the reTerminal Sticky deck 120), is taken up to 120; absent or not a positive whole number, 40 — a longer name is cut there, ending in `...`. The bridge keeps each name to 120 and sends it at the deck's length, so the snapshot the hello brings carries every name at it. `listen` true, from version 6, says the deck only listens (§10.8): it is answered `listening`, then the snapshot. The bridge answers it with the snapshot |
 | `decision` | `id`, `allow` | The answer to a request |
 | `answer` | `id`, `part`, `chosen` | The answer to a question's part: bit n for option n, several for a `multi`, 0 to leave the whole call to the terminal (§4) |
 | `use` | — | "Make me the active deck", from version 5: sent by the deck's Connect when a session is up, else as soon as one is (§10.6). Taken from the cable or an authenticated Wi-Fi session only; it never pairs and never reads the Keychain. The bridge answers with its hello — the deck's hello then brings the snapshot — or, while the cable has another deck, `standby` |
@@ -437,6 +439,7 @@ sequenceDiagram
 | 3 | `idle` and `active` too | The Nextion deck |
 | 4 | Names itself in its hello (`id`, `board`, `link`), and the Wi-Fi join and link (§9, §10.6) | The round knob |
 | 5 | `standby` (§10.2), and sends `use` (§10.3): one active deck of several, its TXT `use=<n>` counter (§10.6, §10.7) | The ONX3248G035 deck |
+| 6 | May say `listen` in its hello (§10.3), and takes `listening` (§10.2): a deck that only listens, beside the active one (§10.8) | The BYTE-90 Series 2 |
 
 The bridge sets what it sends from the last hello (`Deck.asks_questions`, `Deck.shows_idle`, `Deck.body_bytes`), so
 an older deck never gets a record it would drop while a hook waits on it.
@@ -444,6 +447,9 @@ an older deck never gets a record it would drop while a hook waits on it.
 A deck older than version 5 is never sent `standby` (`STANDBY_VERSION`): it is active by the cable or as the startup
 pick, as before, and a session to one that is not active is dropped at its hello; switched away from, its session is
 dropped.
+
+A hello saying `listen` below version 6 is read as an ordinary deck's (`LISTEN_VERSION`): the field is new with the
+version, so an older deck never sends it by chance.
 
 The hello's `body` needs no version: it says its own size, and a deck that sends none gets 2048 B bodies as before.
 
@@ -551,3 +557,37 @@ is reached at once (`browse.py`). It is standard library only, so it runs macOS'
 - **`dns-sd` ending by itself counts every deck gone**, and the browse runs again 30 s later (`RESTART_S`); a `-L`
   ending by itself is forgotten, to be started again as a deck is paired (`rescan()`). The bridge stopping — at exit,
   or at SIGTERM, which shuts its server down — ends every child, and none is started after.
+
+### 10.8 Decks that only listen
+
+A deck may only listen: it hears every record and answers none — the BYTE-90 Series 2, which speaks what an agent is
+doing and leaves every answer to the terminal. It sits beside the active deck, so two decks run at once: one that
+answers, one that listens.
+
+- **Its hello says `listen` true at version 6 or later** (`LISTEN_VERSION`, §10.3), and the bridge answers `listening`,
+  then the snapshot from `reset` (`listen_hello()`). A deck that gets `reset` with no `listening` before it is on a
+  bridge older than 0.2.29, which took it for a deck that answers: it stays silent and says to update the bridge.
+- **Nothing is held for it.** `device_ready()` is the active deck's alone, so with only a listener attached a request
+  goes straight to the terminal, as with no deck. A question goes out only while a deck that answers takes questions
+  (§4); a listener alone hears the agent's `needs_you`, its `detail` `Question: …`.
+- **It is never the active deck.** It is never the startup pick or `chosen`, never told `standby`, never stood down by
+  another deck's hello or `use`, and its Wi-Fi link is always looked for — while its own cable is open, that link
+  rests, so it is heard once. It sends no `use`, `decision` or `answer`; a `use` that came would be passed over.
+- **Its records are short** (`for_listener()`): a `request` with `id`, `agent` and `tool`, no `body`; a `question` with
+  `id`, `agent`, `part` and `tool`, no `question` or `options`; an `agent` with no `model`, `tokens` or `context_pct`.
+  So a line stays inside a deck that reads 511 characters. Names go at the active deck's length (§10.3): the bridge
+  keeps one set.
+- **On the cable it wins nothing.** The cable is the bridge's link from the moment the port opens, as ever (§10.6);
+  a listener's hello gives the link back to the deck that had it — asked its hello, which brings it what came
+  meanwhile — and the Wi-Fi decks are looked for again. With no deck that answers left, what was held goes back to
+  the terminal.
+- **A cable silent `SILENT_S` (10 s) after it opens has no deck that answers** (`check_cable()`): a board on it whose
+  deck is off, or a board with no deck. The link goes back as at a listener's hello, so a Series 2 left on USB holds
+  nothing and stands no Wi-Fi deck down. A hello later takes the cable again — a deck that answers wins it as ever.
+- **The bridge remembers who listens**: `listeners.json` (§2) holds each listener's id, marked at its hello with
+  `listen` and cleared at a hello without it — a deck whose listening was turned off is a deck like any other.
+- **Pairing over the cable** runs as for any deck (§9), and makes it no chosen deck.
+- **`GET /health` lists them**: `listeners`, each `id`, `link` and `connected`. The usage is kept fresh while any deck
+  hears the bridge, a listener included (`attached()`).
+- **Two boards on two cables are not served.** The cable is one port (`serial_link.find()`): with two boards attached
+  neither is opened. A listener and a deck that answers each on their own cable needs one of them on Wi-Fi.

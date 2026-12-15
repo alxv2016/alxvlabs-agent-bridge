@@ -136,6 +136,9 @@ How a deck shows each of these is the deck's own; its instructions describe its 
   network's saved password from your Keychain, so macOS asks for your admin password first; cancel there and the deck
   is told so. The password goes to the deck on the cable and nowhere else: the bridge keeps no copy and logs none.
 - **Which deck is active**, when more than one is paired: one at a time, the others on standby until you switch.
+- **Decks that only listen**, beside the active one: a deck that announces what your agents are doing and answers
+  nothing gets every update too, and never holds a request — those stay with the active deck or the terminal. A
+  board left on the cable that says nothing within 10 s holds nothing either.
 
 ## When the bridge is not running
 

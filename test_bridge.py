@@ -3316,5 +3316,254 @@ class LostNetwork(unittest.TestCase):
         self.assertEqual(m.groups(), ("Add", "11", "agentdeck-c1a0"))
 
 
+class ListenOnly(unittest.TestCase):
+    """A deck that only listens (DESIGN.md §10.8): every record, short; nothing held for it; never the active deck,
+    never told `standby`; on the cable it wins nothing; a pairing over the cable makes it no chosen deck."""
+
+    def setUp(self):
+        folder = tempfile.mkdtemp(prefix="bridge-listen-")
+        paths = (pairing.IDS_PATH, pairing.LISTENERS_PATH)
+        pairing.IDS_PATH = os.path.join(folder, "paired.json")
+        pairing.LISTENERS_PATH = os.path.join(folder, "listeners.json")
+
+        def restore():
+            pairing.IDS_PATH, pairing.LISTENERS_PATH = paths
+
+        self.addCleanup(restore)
+        err = contextlib.redirect_stderr(io.StringIO())
+        self.err = err.__enter__()
+        self.addCleanup(err.__exit__, None, None, None)
+
+    @staticmethod
+    def listen(link, deck_id="s2aa", kind="wifi", version=6, listen=True):
+        r = {"type": "hello", "version": version, "id": deck_id, "board": "byte90-s2", "link": kind, "name": 40}
+        if listen:
+            r["listen"] = True
+        link.on_record(r)
+
+    def fakes(self, *ids):
+        b = bridge.Bridge(None, io.StringIO(), hold_s=5)
+        b.pairing_run = lambda *a, **k: self.fail("the Keychain reached")
+        cable = CableFake()
+        nets = {i: NetFake(i) for i in ids}
+        b.attach(cable)
+        for n in nets.values():
+            b.attach(n)
+        return b, cable, nets
+
+    @staticmethod
+    def types(link):
+        return [r["type"] for r in link.sent]
+
+    def test_a_listener_gets_listening_then_the_snapshot_and_every_record_short(self):
+        SeveralDecks.set_paired("s2aa", "s3aa")
+        b, _, nets = self.fakes("s3aa", "s2aa")
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        b.take("hook", h("SessionStart"))
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"])
+        self.assertEqual(self.types(nets["s2aa"])[:3], ["hello", "listening", "reset"])
+        t, result = Hold().held(b)  # a request held for the deck that answers
+        short = next(r for r in nets["s2aa"].sent if r["type"] == "request")
+        self.assertEqual(set(short), {"type", "id", "agent", "tool"})  # no body: a listener never shows it
+        self.assertIn("body", next(r for r in nets["s3aa"].sent if r["type"] == "request"))
+        b.ping()
+        self.assertIn("ping", self.types(nets["s2aa"]))
+        self.assertIs(b.link, nets["s3aa"])
+        self.assertNotIn("standby", self.types(nets["s2aa"]))
+        self.assertEqual(nets["s2aa"].calls[-1], "activate")  # kept as it opened, the drop is undone at its hello
+        self.assertEqual(pairing.listeners(), ["s2aa"])
+        self.assertEqual(b.health()["listeners"], [{"id": "s2aa", "link": "wifi", "connected": True}])
+        nets["s2aa"].lose()  # a listener going lets nothing go
+        self.assertTrue(t.is_alive())
+        b.decide(1, True)
+        t.join(2)
+        self.assertEqual(result["answer"], "allow")
+
+    def test_a_listener_alone_holds_nothing(self):
+        SeveralDecks.set_paired("s2aa")
+        b, _, nets = self.fakes("s2aa")
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"])
+        self.assertFalse(b.device_ready())  # so the handler holds no request: it goes back to the terminal at once
+        self.assertTrue(b.attached())       # while the plan's usage is kept fresh for it
+        b.take("hook", h("SessionStart"))
+        b.take("hook", h("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
+        self.assertIn("request", self.types(nets["s2aa"]))  # still announced: open until the terminal answers
+
+    def test_a_listener_is_never_picked_chosen_or_told_standby(self):
+        SeveralDecks.set_paired("s3aa", "s2aa")
+        pairing.mark_listener("s2aa", True)
+        b, _, nets = self.fakes("s3aa", "s2aa")
+        self.assertEqual(b.pick(), "s3aa")  # the most recently used is a listener: passed over
+        self.assertTrue(nets["s2aa"].wanted())  # always looked for
+        self.assertFalse(b.leads(nets["s2aa"]))
+        nets["s2aa"].open()  # reached first: asked its hello, not made the bridge's link
+        self.assertIsNot(b.link, nets["s2aa"])
+        self.listen(nets["s2aa"])
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        self.assertIs(b.link, nets["s3aa"])
+        b.tell_others("s3aa")
+        b.tell_standby(nets["s2aa"])
+        self.assertNotIn("standby", self.types(nets["s2aa"]))
+
+    def test_a_listener_on_the_cable_gives_the_active_wifi_deck_back_its_link(self):
+        SeveralDecks.set_paired("s2aa", "s3aa")
+        b, cable, nets = self.fakes("s3aa")
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        b.take("hook", h("SessionStart"))
+        cable.open()  # unknown until its hello: the cable is the link for that moment
+        self.assertIs(b.link, cable)
+        self.listen(cable, "s2aa", kind="usb")
+        self.assertIs(b.link, nets["s3aa"])
+        self.assertFalse(b.cable_open())
+        self.assertFalse(b.cable_has(nets["s3aa"]))
+        self.assertEqual(self.types(nets["s3aa"])[-1], "hello")  # asked again: its hello brings what came meanwhile
+        self.assertEqual(self.types(cable)[:3], ["hello", "listening", "reset"])
+        self.assertNotIn("standby", self.types(nets["s3aa"]))
+        self.assertEqual(b.chosen, "s3aa")
+        b.take("hook", h("PreToolUse", tool_name="Bash", tool_input={"command": "ls"}))
+        self.assertEqual(self.types(cable)[-1], "agent")  # every record to the listener too
+        cable.lose()
+        self.assertIs(b.link, nets["s3aa"])
+        self.assertIsNone(b.cable_listener)
+
+    def test_a_request_held_while_a_listener_opened_the_cable_goes_back_with_no_deck(self):
+        SeveralDecks.set_paired("s2aa")
+        b, cable, _ = self.fakes()
+        cable.open()
+        t, result = Hold().held(b)
+        self.listen(cable, "s2aa", kind="usb")
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertIsNone(result["answer"])  # nothing could answer it: the terminal asks
+        self.assertFalse(b.device_ready())
+
+    def test_a_listener_pairs_over_the_cable_and_is_not_chosen(self):
+        b, cable, _ = self.fakes()
+        b.pairing_run = lambda *a, **k: subprocess.CompletedProcess(a, 44, "", "")  # no pairing kept before
+        cable.open()
+        self.listen(cable, "s2aa", kind="usb")
+        b.pair_key = "ab" * 32
+        stored, store = [], pairing.store
+        pairing.store = lambda i, r, run=None: stored.append(i) or True
+        self.addCleanup(setattr, pairing, "store", store)
+        b.wifi_status({"type": "wifi_status", "id": "s2aa", "host": "agentdeck-s2aa.local",
+                       "address": "192.168.1.9", "port": 8443, "fingerprint": "cd" * 32})
+        self.assertEqual(stored, ["s2aa"])
+        self.assertEqual(self.types(cable)[-1], "wifi_paired")  # on the cable, though the cable is not the link
+        self.assertIsNone(b.chosen)
+
+    def test_a_silent_cable_gives_the_active_wifi_deck_back_its_link(self):
+        SeveralDecks.set_paired("s3aa")
+        b, cable, nets = self.fakes("s3aa")
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        cable.open()  # a board on the cable whose deck is off: it never says hello
+        self.assertIs(b.link, cable)
+        self.assertTrue(b.cable_has(nets["s3aa"]))  # its session kept until the cable's hello, which never comes
+        b.check_cable(time.time() + bridge.SILENT_S - 1)
+        self.assertIs(b.link, cable)  # not yet
+        b.check_cable(time.time() + bridge.SILENT_S)
+        self.assertIs(b.link, nets["s3aa"])
+        self.assertFalse(b.cable_open())
+        self.assertFalse(b.cable_has(nets["s3aa"]))
+        self.assertEqual(nets["s3aa"].paused[-1], False)
+        self.assertEqual(self.types(nets["s3aa"])[-1], "hello")
+        self.assertNotIn("standby", self.types(nets["s3aa"]))
+
+    def test_a_request_held_for_a_silent_cable_goes_back_to_the_terminal(self):
+        b, cable, _ = self.fakes()
+        cable.open()
+        t, result = Hold().held(b)
+        b.check_cable(time.time() + bridge.SILENT_S)
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertIsNone(result["answer"])
+        self.assertFalse(b.device_ready())
+
+    def test_a_deck_that_answers_late_on_a_silent_cable_takes_it(self):
+        SeveralDecks.set_paired("s3aa")
+        b, cable, nets = self.fakes("s3aa")
+        b.pairing_run = lambda *a, **k: subprocess.CompletedProcess(a, 44, "", "")
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        cable.open()
+        b.check_cable(time.time() + bridge.SILENT_S)
+        self.assertIs(b.link, nets["s3aa"])
+        cable.hello("bbbb")  # another deck, booted late on the cable: the cable wins as ever
+        self.assertIs(b.link, cable)
+        self.assertTrue(b.cable_open())
+        self.assertIn("reset", self.types(cable))
+
+    def test_a_listener_on_a_silent_cable_is_heard(self):
+        SeveralDecks.set_paired("s2aa", "s3aa")
+        b, cable, nets = self.fakes("s3aa")
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        cable.open()
+        b.check_cable(time.time() + bridge.SILENT_S)
+        self.listen(cable, "s2aa", kind="usb")  # the person turns the deck on after the cable opened
+        self.assertIs(b.link, nets["s3aa"])
+        sent = self.types(cable)
+        self.assertEqual(sent[sent.index("listening") + 1], "reset")
+        self.assertFalse(b.cable_open())
+
+    def test_a_listeners_use_is_passed_over(self):
+        SeveralDecks.set_paired("s2aa", "s3aa")
+        b, cable, nets = self.fakes("s3aa")
+        nets["s3aa"].open()
+        nets["s3aa"].hello()
+        cable.open()
+        self.listen(cable, "s2aa", kind="usb")
+        cable.on_record({"type": "use"})
+        self.assertIs(b.link, nets["s3aa"])
+
+    def test_a_listeners_agent_records_carry_nothing_unspoken(self):
+        self.assertEqual(bridge.for_listener({"type": "agent", "id": "a", "name": "n", "state": "working",
+                                              "detail": "Question: x", "model": "Opus 5.5", "tokens": 9,
+                                              "context_pct": 3}),
+                         {"type": "agent", "id": "a", "name": "n", "state": "working", "detail": "Question: x"})
+
+    def test_listen_before_version_6_is_not_read(self):
+        SeveralDecks.set_paired("s2aa")
+        b, _, nets = self.fakes("s2aa")
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"], version=5)
+        self.assertNotIn("listening", self.types(nets["s2aa"]))
+        self.assertIs(b.link, nets["s2aa"])  # a deck like any other, as a bridge before 6 would take it
+        self.assertEqual(pairing.listeners(), [])
+
+    def test_a_deck_that_stops_listening_is_a_deck_again(self):
+        SeveralDecks.set_paired("s2aa")
+        b, _, nets = self.fakes("s2aa")
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"])
+        self.listen(nets["s2aa"], listen=False)
+        self.assertNotIn(nets["s2aa"], b.listeners)
+        self.assertEqual(pairing.listeners(), [])
+
+    def test_a_listeners_records_are_cut_to_what_it_announces(self):
+        self.assertEqual(bridge.for_listener({"type": "request", "id": 1, "agent": 2, "tool": "Bash", "body": "rm",
+                                              "cut": False}), {"type": "request", "id": 1, "agent": 2, "tool": "Bash"})
+        self.assertEqual(bridge.for_listener({"type": "question", "id": 3, "agent": 2, "part": 0, "tool": "Ask",
+                                              "question": "q", "options": ["a"], "multi": False}),
+                         {"type": "question", "id": 3, "agent": 2, "part": 0, "tool": "Ask"})
+        usage = {"type": "usage", "five_hour_pct": 1}
+        self.assertIs(bridge.for_listener(usage), usage)
+
+    def test_the_listener_ids_file_round_trips(self):
+        pairing.mark_listener("s2aa", True)
+        pairing.mark_listener("s2bb", True)
+        pairing.mark_listener("s2aa", False)
+        self.assertEqual(pairing.listeners(), ["s2bb"])
+        with open(pairing.LISTENERS_PATH, "w") as f:
+            f.write("not json")
+        self.assertEqual(pairing.listeners(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
