@@ -3523,6 +3523,22 @@ class ListenOnly(unittest.TestCase):
         t.join(2)
         self.assertEqual(result["answer"], "allow")
 
+    def test_listening_carries_the_listener_version_a_deck_counts_on(self):
+        SeveralDecks.set_paired("s2aa", "s2bb")  # paired: the cable's hello reads no Keychain
+        b, cable, nets = self.fakes("s2aa")
+        nets["s2aa"].open()
+        self.listen(nets["s2aa"])
+        cable.open()
+        self.listen(cable, "s2bb", kind="usb")
+        for link in (nets["s2aa"], cable):
+            listening = next(r for r in link.sent if r["type"] == "listening")
+            # A whole number, never a bool, the record nothing else: a deck below its floor says to update the bridge
+            self.assertEqual(listening, {"type": "listening", "version": bridge.LISTENER_VERSION})
+            self.assertIs(type(listening["version"]), int)
+        self.assertEqual(bridge.LISTENER_VERSION, 1)  # 0.2.32: the first to say it; 0.2.29 to 0.2.31 send none
+        line = encode_line({"type": "listening", "version": bridge.LISTENER_VERSION})
+        self.assertEqual(decode_line(line), {"type": "listening", "version": 1})  # one plain field: depth and line safe
+
     def test_a_listener_alone_holds_nothing(self):
         SeveralDecks.set_paired("s2aa")
         b, _, nets = self.fakes("s2aa")

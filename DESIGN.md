@@ -375,7 +375,7 @@ does with these lines, and its §6 what a record shows on the glass; the code he
 | Record | Fields | Does |
 | --- | --- | --- |
 | `hello` | — | Asks the deck for its hello, as a link opens and when the link in use changes (§10.4) |
-| `listening` | — | "You only listen", to a deck whose hello said `listen` (§10.8), right after that hello and before the snapshot's `reset`; a deck that gets `reset` with no `listening` before it knows the bridge is older than version 6 |
+| `listening` | `version` (from 0.2.32) | "You only listen", to a deck whose hello said `listen` (§10.8), right after that hello and before the snapshot's `reset`; a deck that gets `reset` with no `listening` before it knows the bridge is older than version 6. `version` is what a listener may count on (`LISTENER_VERSION`, §10.8): 1 from 0.2.32; absent from 0.2.29 to 0.2.31 |
 | `reset` | — | Everything on the deck forgotten; the snapshot follows: sessions, sub-agents, the usage, open requests and questions |
 | `agent` | `id`, `parent` (0 for a session), `name` (the deck's hello `name` in characters, else 40), `state` (`working`, `needs_you`, `done`, `idle`), `since_s`, `detail` (64), `context_pct`, `tokens`, `model` (24), `kind` (24) on a sub-agent — its type as its agent map names it, humanized for the glass (`doc-reviewer` "Doc reviewer", a plugin's namespace dropped; `kind_name`), its `name` being its task's description — absent on a session, `active` false for an agent of a previous chat, and `limit` (`five_hour`, `seven_day`, `unknown`) on an agent whose turn a usage limit ended, absent otherwise | A page added or changed — sent only when something but `since_s` changed, the deck counting it up itself (§4). `idle` and `active` go only to a deck of `version` 3 or later; an older one gets `done`. `limit` is on the record that first says `done`, or `idle`, for that turn; `unknown` until the transcript names the window, then that window; gone once the agent works again (§3) |
 | `remove` | `id` | A page gone |
@@ -452,6 +452,9 @@ dropped.
 
 A hello saying `listen` below version 6 is read as an ordinary deck's (`LISTEN_VERSION`): the field is new with the
 version, so an older deck never sends it by chance.
+
+`listening`'s `version` (§10.2) needs no deck version: it goes only to a deck of version 6 that said `listen`, and
+that deck reads it by name — its own floor, not the deck's `version`, decides what it does with it (§10.8).
 
 The hello's `body` needs no version: it says its own size, and a deck that sends none gets 2048 B bodies as before.
 
@@ -592,6 +595,11 @@ answers, one that listens.
 - **Its hello says `listen` true at version 6 or later** (`LISTEN_VERSION`, §10.3), and the bridge answers `listening`,
   then the snapshot from `reset` (`listen_hello()`). A deck that gets `reset` with no `listening` before it is on a
   bridge older than 0.2.29, which took it for a deck that answers: it stays silent and says to update the bridge.
+- **`listening` says what a listener may count on**: its `version` (`LISTENER_VERSION`), a whole number raised only
+  when a listener's records or what is held for it change — never with each release — so a deck names its floor once
+  and compares one number. 1, from 0.2.32: a question reaches a listener alone, and names come at its own length.
+  0.2.29 to 0.2.31 send `listening` with no `version`, so a deck reads its absence as 0 and, wanting 1, says to update
+  the bridge (the BYTE-90 Series 2 does). A deck that reads `listening` by its type alone passes the field over.
 - **Nothing is held for it.** `device_ready()` is the active deck's alone, so with only a listener attached a request
   goes straight to the terminal, as with no deck.
 - **A question reaches it whether or not a deck takes it.** While a deck that answers takes questions (§4), the

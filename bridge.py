@@ -89,6 +89,9 @@ IDLE_VERSION = 3       # And the state "idle" and `active`
 NAMED_VERSION = 4      # And names the deck: `id`, `board` and `link` (DESIGN.md §10.3)
 STANDBY_VERSION = 5    # And takes `standby` and sends `use`: one active deck of several (DESIGN.md §10.5)
 LISTEN_VERSION = 6     # And may say `listen`: a deck that announces and never answers (DESIGN.md §10.8)
+# What a listener may count on, in `listening`'s `version`: raised only when that changes, never with each release, so
+# a deck names its floor once (DESIGN.md §10.8). 1 from 0.2.32: questions to a listener alone, names at its own length.
+LISTENER_VERSION = 1
 VISIT_S = 60.0  # A deck to be told `standby`, or whose TXT `use` counter moved, is looked for so long (DESIGN.md §10.7)
 HELLO_FIELD = re.compile(r"[a-z0-9-]{1,16}")  # A hello's names, as the deck sends them (deck_link.h kMaxHelloField)
 SILENT_S = 10.0  # A cable that says no hello this long after it opens has no deck that answers on it (DESIGN.md §10.8)
@@ -614,7 +617,8 @@ class Bridge:
         if self.refresh is not None:
             self.refresh.ask()
         with self.lock:
-            source.send({"type": "listening"})  # The confirmation: a bridge before it sends `reset` straight away
+            # The confirmation, with what the listener may count on: a bridge before it sends `reset` straight away
+            source.send({"type": "listening", "version": LISTENER_VERSION})
             for rec in self.deck.snapshot(time.time()):
                 source.send(for_listener(rec, source.name_chars))
 
