@@ -65,7 +65,7 @@ flowchart LR
 | `bridge.py` | The server, on `127.0.0.1` only, one at a time — a second finds the port taken and goes before it touches the deck: each input through the state machine, each record a JSON line on stdout; `--record FILE` keeps every input with its arrival time, the transcripts' included; `--port`, else `DECK_BRIDGE_PORT`, else 8737 — the same port `hook.py` posts to; `--context-window N`, the window a VS Code session's context share is taken of until a terminal session's status line has given its model's |
 | `state.py` | The state machine (`Deck`): pure, the clock passed in, so a recording replays into the same records |
 | `link.py` | What every link to the deck shares (§10): the `@deck <crc32> <json>` lines, framed and read, and `Link`, the one interface the bridge talks to — `kind` (`usb`, `wifi`), `grace_s`, `path`, `connected`, `start()`, `send()`, `release()`, each deck there, record and loss reported through `on_open`, `on_record` and `on_lost`. The cable's is `serial_link.py`, Wi-Fi's `net_link.py` |
-| `serial_link.py` | The USB cable, a `Link` with no grace: the deck's port found and opened with DTR and RTS low, so the chip does not reset; its lines read on one thread, the board's log apart from the `@deck` frames; records written on another from a queue, so `send()` returns at once. A line the deck does not take in 1 s (`WRITE_WAIT_S`), or one past 256 waiting (`OUT_LINES`), is dropped and the port kept: the bridge sends under its lock, and a deck that stops reading — booting, hung, or a firmware that never reads the line — would otherwise hold every hook past `hook.py`'s 2 s. The queue is emptied as the port opens and closes; the deck's next hello brings everything again |
+| `serial_link.py` | The USB cable, a `Link` with no grace: the deck's port found and opened with DTR and RTS low, so the chip does not reset; its lines read on one thread, the board's log apart from the `@deck` frames; records written on another from a queue, so `send()` returns at once. A line the deck does not take in 1 s (`WRITE_WAIT_S`), or one past 256 waiting (`OUT_LINES`), is dropped and the port kept: the bridge sends under its lock, and a deck that stops reading — booting, hung, or a firmware that never reads the line — would otherwise hold every hook past `hook.py`'s 2 s. The queue is emptied as the port opens and closes; the deck's next hello brings everything again. A flasher or a monitor that locks the port (`locked_elsewhere()`) has it to itself: the link steps aside with the port open and untouched, and takes it back once the lock has been free 3 s (§10.6) |
 | `transcripts.py` | After each hook but `SessionEnd` — before a `StopFailure` is fed, not after — and each second while an agent works, a request is open, or for 5 s after a `StopFailure` (`LIMIT_WATCH_S`) until its usage limit's line is read, the session's transcript — its `isSidechain` lines skipped — and, for a hook with `agent_id` and `agent_type`, the sub-agent's (`agent_transcript_path`, else `<session_id>/subagents/agent-<agent_id>.jsonl` beside it) read on from where the last read stopped: the newest response's context, model and output tokens (`response_tokens`) and its `effort`, a response's lines carrying its final count, a new `ai-title`, the tool calls that ended, an interrupt no response came after, a usage limit's line — its window and reset (§3) — and a sub-agent's `description` from its `.meta.json`, once; each as a `transcript` input |
 | `usage_cache.py` | Once a second, `~/.claude.json` parsed again if it changed, and only its `cachedUsageUtilization` kept: a new fetch's two windows as a `usage-cache` input in the status line's shape. `bridge.py --no-usage-cache` leaves the file unread |
 | `usage_refresh.py` | While the deck is attached, `claude -p /usage --settings '{"disableAllHooks": true}' --no-session-persistence` as the deck says hello, `BUSY_S`, 300 s, after the last while an agent works, `AFTER_TURN_S`, 120 s, after a turn ends, at once as a window's `resets_at` passes or a usage limit stops a turn, and otherwise `--refresh-usage`, 3600 s, after the last (0 never) — never two within `MIN_GAP_S`, 60 s, and each run's outcome logged. The developer's choice, 2026-11-15, over 2026-10-29's hourly: the 5-hour share moves a point in minutes while agents work, a reconnect inherited the rest of the hour, and a window past its reset showed nothing until the next fetch. The cache so holds a fresh fetch: it fires no hooks — so no page of its own on the deck — keeps no session, and asks the model nothing. `--bare` would skip the login `/usage` needs `[R]` 2026-10-29 |
@@ -198,7 +198,8 @@ same `hook.py` and `bridge.py`.
 - **An update replaces a running bridge.** Claude Code keeps the old version's folder, marked `.orphaned_at`, beside
   the new one `[R]` 2026-10-30, so a folder still there says nothing: the bridge goes once `installed_plugins.json`
   no longer lists its folder, having listed it, or its folder carries the mark. It waits for any request it holds, so
-  no answer is cut off, then lets go of the port and the cable and starts the listed version's `bridge.py` itself
+  no answer is cut off, and while the port is lent out (`/release`), which the new bridge would take from the
+  flasher (`stop_reason()`), then lets go of the port and the cable and starts the listed version's `bridge.py` itself
   (`successor()`), so the deck is back within about `PLUGIN_CHECK_S` (10 s) of the update — the developer's ask,
   2026-11-05: waiting for the next hook left the deck with no bridge until a session did something. A plugin disabled
   or uninstalled starts nothing. The same path restarts a bridge that has lost its local network, starting its own
@@ -267,6 +268,7 @@ driver — but the bridge does not yet. Until it does, the plugin's hooks never 
 | A lost local network (§10.6): seen once `[MAC]` 2026-11-19 — a bridge started by an update's restart reached the deck c1a0 over Wi-Fi, then hours later got only `No route to host` and unresolved `.local` names while Terminal pinged the deck, connected to its port 8443 and resolved it with `dns-sd -G`; a bridge started by a hook reached it at once. Its cause, whether a bridge restarted by the old one gets the network back — it carries the old one's Local Network permission — and whether a blocked bridge's own `dns-sd -G` still finds the deck, are unseen; the detection and the restart are tested against stand-ins only `[?]` | Open `[?]` | The next lost network: the log's `has lost its local network` line, then whether the restarted bridge says `reached over Wi-Fi` or the same line with `not again` |
 | Decks that only listen, version 6 (§10.8): the hello's `listen`, `listening`, the short records, a question no deck takes told to the listeners alone, the cable given back at a listener's hello or after `SILENT_S`, and a listener kept on Wi-Fi beside an active deck are tested in `test_bridge.py` against fakes, not yet walked with a deck | Open `[?]` | The BYTE-90 Series 2's deck built, then one session with it listening beside an active deck, on the cable and on Wi-Fi |
 | The plugin end to end: installed from the GitHub marketplace, the bridge started by a hook, stopped by a disable and by an uninstall | Open `[?]` | One install from `alxv2016/alxvlabs-agent-bridge` with the deck attached |
+| The cable stepping aside for a locked port (§10.6): tested on a pseudo-terminal only — the lock seen, nothing read or written while it is held, the port's mode left alone, taken back once free. On a real port: that the `flock` is seen on a `/dev/cu.*` device as on a pseudo-terminal, that esptool's connect never meets a byte of the bridge's, that a USB Serial/JTAG port gone and back at the reset finds the monitor's lock before the bridge touches DTR and RTS, and that `idf.py flash monitor` keeps the boot log whole, are unseen `[?]` | Open `[?]` | `idf.py flash monitor` with the bridge running, on the ONX3248G035's CH340K and on a USB Serial/JTAG board |
 
 ---
 
@@ -469,6 +471,29 @@ usage as before.
 | Trust | The cable | TLS with the deck's certificate pinned by its SHA-256, no CA trusted; then the deck's `agentdeck-challenge <nonce>` — 32 random bytes in lowercase hex — answered within 5 s (the knob's `kAuthMs`; `AUTH_S` 10 s here) with `agentdeck-answer <HMAC-SHA256 of the nonce under the shared key>`, and its `agentdeck-ok` before any `@deck` line |
 | Grace (`grace_s`) | 0 s: a pulled cable means the developer has gone to the terminal, so what is held goes at once | 15 s (`GRACE_S`): a deck back within it gets what is held again in the snapshot — the link comes back 5–10 s after the deck's Wi-Fi does (the knob's AGENT_DECK §19.4) |
 | Carries | Every record, the Wi-Fi join's and pairing's included | Every record but the Wi-Fi join's and pairing's (§9) |
+
+- **The cable steps aside for a program that locks the port** (`serial_link.py`, from 0.2.32). esptool and the
+  ESP-IDF monitor open the port with pyserial's `exclusive=True`, a `flock` LOCK_EX taken before their first byte
+  (esptool 5.7 `loader.py`, esp-idf-monitor 1.11 `idf_monitor.py`) `[R]` 2026-12-16. The bridge takes no lock, so the
+  tool opens the port beside it; the bridge sharing it read away the bootloader's answers and the monitor's lines, and
+  wrote its pings to the ROM. So the link looks for another's lock (`locked_elsewhere()`: a shared lock with
+  `LOCK_NB`, let go at once, never held) every `PROBE_S` (0.1 s), and on every read and every write before it
+  touches the port:
+  1. **Held: the link steps aside** (`step_aside()`) — the deck lost, as a pulled cable (no grace: what is held goes
+     to the terminal, a paired deck's Wi-Fi link takes over), the queue emptied, the port kept open but neither read
+     nor written, its lines and its mode the tool's. Closing it would not do: opening it again lowers DTR and RTS,
+     which on these boards reset the chip in the tool's hands.
+  2. **The port found again while held** — a USB Serial/JTAG board's port gone and back at the chip's reset, the
+     monitor already on it — is opened raw (`open_raw()`) and nothing more: no DTR, RTS or `tcsetattr` until it is
+     free.
+  3. **Free `RESUME_S` (3 s), the link takes the port back** (`take()`): set up as at an open, then `on_open`, so the
+     deck says hello and gets the snapshot. `idf.py flash monitor` closes esptool's port and opens the monitor's about
+     a second apart, and the chip's boot log between is the monitor's.
+  4. **While stepped aside the bridge does not restart** (`lent()`), for an update or a lost network: the new bridge
+     would come between the port and the tool. `GET /health` names the port in `port_in_use`.
+  A tool that takes no lock — `screen`, `minicom`, pyserial without `exclusive` — is not seen: it still needs
+  `/release`. The look costs a flasher one refusal only if it locks in the microseconds the shared lock is held.
+  Walked on a pseudo-terminal only `[?]` (§8): a flash and a monitor on both boards' ports are open.
 
 - **Several decks, one active.** Records, pings and acks go to the active deck alone (`Bridge.link`); the bridge holds
   its capabilities, from its last hello, read again from each new active deck's. The others are on standby. Which

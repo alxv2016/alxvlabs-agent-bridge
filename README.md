@@ -169,8 +169,15 @@ By hand it prints each update it sends the deck, and the deck's own log lines as
 
 ## Flashing a deck while the bridge runs
 
-The bridge keeps the deck's USB port open. A tool that needs the port — a flasher, a serial monitor, a serial
-terminal — must ask it to let go first:
+The bridge keeps the deck's USB port open. From 0.2.32 it steps aside by itself for a tool that locks the port as it
+opens it, as esptool and the ESP-IDF monitor do — `idf.py flash`, `idf.py monitor`, `idf.py flash monitor`, VS Code's
+ESP-IDF extension, any pyserial tool opened with `exclusive=True`. Nothing to run first and no time limit: the bridge
+stops reading and writing before the tool's first byte, leaves the port's lines and speed as the tool sets them, and
+takes the port back once it has been free 3 s. Meanwhile the deck is off the cable — a request goes to the terminal,
+and a deck paired on Wi-Fi carries on there — and its log says `… is in use by another program`.
+
+A tool that does not lock the port — `screen`, `minicom`, a pyserial script without `exclusive=True` — must still ask
+the bridge to let go first:
 
 ```sh
 curl -s -X POST -d '{"seconds": 600}' http://127.0.0.1:8737/release
@@ -189,7 +196,7 @@ curl -s -X POST -d '{"seconds": 600}' http://127.0.0.1:8737/release
 | Requests never reach the deck | Claude Code is approving them itself, in auto mode or by a rule, so no permission prompt exists to send |
 | Usage on the deck lags VS Code's panel | It refreshes every 5 minutes while an agent works and 2 minutes after a turn; type `/usage` in any terminal `claude` session for fresh figures at once |
 | No context share on a VS Code session's page | The bridge does not know that model's window: run one terminal session on it, or pass `--context-window` |
-| A flasher or monitor cannot open the port | The bridge holds it: release it as above |
+| A flasher or monitor cannot open the port, or reads garbage | A tool that locks the port needs a bridge at 0.2.32 or later; one that does not needs it released as above. `curl -s http://127.0.0.1:8737/health` shows `port_in_use` while the bridge has stepped aside |
 
 ## What it reads and sends
 

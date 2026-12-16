@@ -52,6 +52,8 @@ from link import decode as decode_line, encode as encode_line  # noqa: E402
 
 # The paired decks' ids in a scratch file: a test never writes the developer's own.
 pairing.IDS_PATH = os.path.join(tempfile.mkdtemp(prefix="bridge-test-"), "paired.json")
+# And the listeners beside them: a test never marks the developer's own decks as listening (DESIGN.md §10.8).
+pairing.LISTENERS_PATH = os.path.join(os.path.dirname(pairing.IDS_PATH), "listeners.json")
 # And a `security` that is not there: a test never reaches the developer's Keychain, even by a hello on the cable.
 pairing.SECURITY = os.path.join(tempfile.mkdtemp(prefix="bridge-test-"), "security")
 
@@ -1141,6 +1143,19 @@ class Plugin(unittest.TestCase):
         b.take("hook", h("PermissionRequest", tool_name="Bash", tool_input={"command": "ls"}))
         b.waiting[1] = [threading.Event(), None]
         self.assertTrue(b.holding())
+        self.assertIsNone(bridge.stop_reason(b, bridge.UPDATED))
+        b.waiting.clear()
+        self.assertEqual(bridge.stop_reason(b, bridge.UPDATED), bridge.UPDATED)
+
+    def test_a_lent_port_keeps_an_updated_bridge_until_it_comes_back(self):
+        b = bridge.Bridge(None, io.StringIO())
+        cable = CableFake()
+        b.attach(cable)
+        cable.released_until = time.time() + 600  # the port lent out for a flash: the new bridge would take it
+        self.assertIsNone(bridge.stop_reason(b, bridge.UPDATED))
+        self.assertEqual(bridge.stop_reason(b, "the plugin was disabled"), "the plugin was disabled")  # starts none
+        cable.released_until = 0.0
+        self.assertEqual(bridge.stop_reason(b, bridge.UPDATED), bridge.UPDATED)
 
     def test_a_hook_starts_the_installed_version(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as old, \
@@ -1684,6 +1699,133 @@ class Link(unittest.TestCase):
             link.close()
             os.close(master)
             os.close(slave)
+
+    def pty_link(self, resume_s=0.3):
+        """A SerialLink on a pseudo-terminal, its openings and losses counted, RESUME_S made short."""
+        import pty
+        try:
+            master, slave = pty.openpty()
+        except OSError as e:
+            self.skipTest(f"no pseudo-terminal here: {e}")
+        real_resume = serial_link.RESUME_S
+        serial_link.RESUME_S = resume_s
+        events = {"open": 0, "lost": 0}
+        notes = []
+
+        def count(kind):
+            events[kind] += 1
+
+        link = serial_link.SerialLink(lambda record: None, lambda: count("open"), on_lost=lambda: count("lost"),
+                                      port=os.ttyname(slave), on_note=notes.append)
+
+        def done():
+            serial_link.RESUME_S = real_resume
+            link.stopping = True
+            link.close()
+            os.close(master)
+            os.close(slave)
+
+        self.addCleanup(done)
+        return link, master, slave, events, notes
+
+    @staticmethod
+    def flasher(slave):
+        """What esptool and the ESP-IDF monitor do as they open the port: pyserial's `exclusive=True`."""
+        import fcntl
+        fd = os.open(os.ttyname(slave), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+
+    def test_a_flasher_that_locks_the_port_has_it_to_itself(self):
+        import select
+        link, master, slave, events, notes = self.pty_link()
+        link.start()
+        self.assertTrue(until(lambda: events["open"] == 1))
+        flasher = self.flasher(slave)
+        try:
+            os.write(master, b"the bootloader's answer\n")  # what the chip says once the flasher has the port
+            self.assertTrue(until(lambda: events["lost"] == 1, 2))  # the deck lost to the bridge, as a pulled cable
+            self.assertTrue(until(lambda: select.select([flasher], [], [], 0)[0], 2))
+            self.assertEqual(os.read(flasher, 4096), b"the bootloader's answer\n")  # all the flasher's, none read away
+            self.assertFalse(link.connected)
+            self.assertFalse(link.send({"type": "ping"}))  # nothing of the bridge's goes to the chip
+            time.sleep(0.5)  # past RESUME_S: the lock still held, so the port stays the flasher's
+            self.assertEqual(select.select([master], [], [], 0)[0], [])
+            self.assertEqual(events, {"open": 1, "lost": 1})
+            self.assertIn("in use by another program", notes[0])
+        finally:
+            os.close(flasher)  # the flash done: the lock goes with the port
+        self.assertTrue(until(lambda: events["open"] == 2, 3))
+        self.assertTrue(link.connected)
+        self.assertTrue(link.send({"type": "ping"}))
+        self.assertTrue(until(lambda: select.select([master], [], [], 0)[0], 2))
+        self.assertIn(b'{"type":"ping"}', os.read(master, 4096))
+        self.assertIn("free again", notes[-1])
+
+    def test_a_write_finds_the_flasher_first(self):
+        """A line queued as the flasher locks the port goes nowhere: the writer looks at the lock before it writes."""
+        import select
+        link, master, slave, events, _ = self.pty_link()
+        link.fd = os.open(os.ttyname(slave), os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)  # open, no reader running
+        link.path = os.ttyname(slave)
+        flasher = self.flasher(slave)
+        try:
+            link.write(serial_link.encode({"type": "ping"}))
+            self.assertEqual(select.select([master], [], [], 0.1)[0], [])
+            self.assertTrue(link.yielded)
+            self.assertEqual(events["lost"], 1)
+        finally:
+            os.close(flasher)
+
+    def test_a_port_locked_as_the_link_opens_it_is_left_untouched(self):
+        """The port found again after the chip's reset, the monitor already on it: its mode is the monitor's until it
+        lets go, and the deck is never told the port opened."""
+        import termios
+        link, master, slave, events, notes = self.pty_link()
+        flasher = self.flasher(slave)
+        attrs = termios.tcgetattr(flasher)
+        attrs[4] = attrs[5] = termios.B9600
+        termios.tcsetattr(flasher, termios.TCSANOW, attrs)
+        try:
+            link.start()
+            self.assertTrue(until(lambda: link.fd is not None, 3))
+            time.sleep(0.5)  # past RESUME_S
+            self.assertEqual(termios.tcgetattr(flasher)[4], termios.B9600)
+            self.assertEqual(events, {"open": 0, "lost": 0})
+            self.assertFalse(link.connected)
+            self.assertIn("in use by another program", notes[0])
+        finally:
+            os.close(flasher)
+        self.assertTrue(until(lambda: events["open"] == 1, 3))
+        self.assertEqual(termios.tcgetattr(slave)[4], termios.B115200)  # the bridge's own mode once it is free
+        self.assertEqual(events["lost"], 0)
+
+    def test_a_release_while_stepped_aside_says_no_second_loss(self):
+        link, master, slave, events, _ = self.pty_link()
+        link.start()
+        self.assertTrue(until(lambda: events["open"] == 1))
+        flasher = self.flasher(slave)
+        try:
+            self.assertTrue(until(lambda: link.yielded, 2))
+            link.release(60)
+            self.assertFalse(link.yielded)
+            self.assertIsNone(link.fd)
+            self.assertEqual(events["lost"], 1)
+        finally:
+            os.close(flasher)
+
+    def test_a_stepped_aside_cable_keeps_the_bridge_from_restarting(self):
+        b = bridge.Bridge(None, io.StringIO())
+        cable = CableFake()
+        b.attach(cable)
+        cable.yielded = True  # a flasher has the port's lock
+        cable.path = "/dev/cu.usbmodem101"
+        self.assertTrue(b.lent())
+        self.assertIsNone(bridge.stop_reason(b, bridge.UPDATED))
+        self.assertEqual(b.health()["port_in_use"], "/dev/cu.usbmodem101")
+        cable.yielded = False
+        self.assertFalse(b.lent())
+        self.assertIsNone(b.health()["port_in_use"])
 
     def test_a_deck_that_stops_reading_does_not_hold_up_the_hooks(self):
         """A firmware that never reads the line fills the port's buffer; a hook must still go through at once, its

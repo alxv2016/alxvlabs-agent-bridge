@@ -23,8 +23,9 @@ otherwise (hourly by default, 0 never), as the VS Code extension does not save i
 With the deck attached, each permission request is held for its answer, up to --hold seconds; Claude Code's own
 prompt shows meanwhile, and whichever answers first settles it (DESIGN.md §4). A question (AskUserQuestion) is held
 the same way, at its PermissionRequest, the terminal asking it meanwhile. With no
-deck, or --no-serial, each goes back at once with no decision. POST /release {"seconds": N} lets go of the port
-for flashing, the boot check or a screenshot; the bridge opens it again afterwards and sends the deck everything.
+deck, or --no-serial, each goes back at once with no decision. A flasher or a monitor that locks the port as it opens
+it (esptool, the ESP-IDF monitor) has it to itself until it lets go; POST /release {"seconds": N} lets go of the port
+for a tool that does not lock it. Either way the bridge opens it again afterwards and sends the deck everything.
 
 The deck's Connect, on its Wi-Fi page, sends its scan on the cable (`wifi_join`): the bridge crosses it with the Mac's
 saved networks and sends the one left, with its password from the Keychain behind macOS's admin prompt (`wifi`), or
@@ -195,12 +196,13 @@ def successor(why: str, name: str, own: str = HERE, claude_dir: str = plugin_sta
 
 def stop_reason(bridge, gone: str | None) -> str | None:
     """Why the ticker stops the bridge now, given what the plugin's watch says (`gone`): that, or the local network
-    lost and a restart wanted — never out from under an answer, as the next look finds the request settled, and never
-    while the port is lent out, which a bridge started now would take from the flasher (DESIGN.md §5, §10.6)."""
+    lost and a restart wanted. A stop that starts another bridge waits: never out from under an answer, as the next
+    look finds the request settled, and never while the port is lent out, which the new bridge would take from the
+    flasher — the watch says it again at its next look (DESIGN.md §5, §10.6)."""
     why = gone
-    if why is None and bridge.restart_wanted and not bridge.lent():
+    if why is None and bridge.restart_wanted:
         why = NETWORK_LOST
-    if why in (UPDATED, NETWORK_LOST) and bridge.holding():
+    if why in (UPDATED, NETWORK_LOST) and (bridge.holding() or bridge.lent()):
         return None
     return why
 
@@ -1042,8 +1044,10 @@ class Bridge:
         print("bridge: the bridge reaches its local network again", file=sys.stderr)
 
     def lent(self) -> bool:
-        """Whether the cable's port is lent out (/release): a bridge started now would take it from the flasher."""
-        return any(getattr(link, "released_until", 0.0) > time.time() for link in self.links)
+        """Whether the cable's port is lent out (/release) or another program has locked it (the link stepped aside):
+        a bridge started now would come between the port and the flasher."""
+        return any(getattr(link, "released_until", 0.0) > time.time() or getattr(link, "yielded", False)
+                   for link in self.links)
 
     def health(self) -> dict:
         """What GET /health says: the deck the records go to, as before, and which deck is active and which on
@@ -1066,7 +1070,8 @@ class Bridge:
                                       "link": getattr(other, "kind", None), "connected": other.connected}
                                      for other in list(self.listeners)),
                                     key=lambda d: (d["link"] or "", d["id"] or "")),
-                "network_blocked": dict(self.network_lost) if self.network_lost is not None else None}
+                "network_blocked": dict(self.network_lost) if self.network_lost is not None else None,
+                "port_in_use": next((link.path for link in self.links if getattr(link, "yielded", False)), None)}
 
     def ping(self) -> None:
         if self.link is not None:
@@ -1345,7 +1350,7 @@ def main() -> int:
         bridge.stand_in = (args.answer[0], float(args.answer[1]))
     if not args.no_serial:
         link = SerialLink(None, bridge.on_open, on_log=lambda line: print(f"board: {line}", file=sys.stderr),
-                          port=args.serial)
+                          port=args.serial, on_note=lambda line: print(f"bridge: {line}", file=sys.stderr))
         bridge.attach(link)  # Its records, opening and loss, told with the link
         link.start()
         # A link over Wi-Fi to each deck paired on the cable: standing down while the cable has its deck.
