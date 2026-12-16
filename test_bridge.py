@@ -3615,6 +3615,22 @@ class ListenOnly(unittest.TestCase):
         self.assertEqual(self.types(cable)[-1], "wifi_paired")  # on the cable, though the cable is not the link
         self.assertIsNone(b.chosen)
 
+    def test_a_listeners_wifi_link_rests_while_it_listens_on_the_cable(self):
+        # The Series 2 deck ends its Wi-Fi session when its cable speaks (its DECK_LINK §7.1): the bridge must not
+        # dial it again while it listens there, or the session would come and go every RETRY_S. The cable gone,
+        # the link is poked and looks for it at once.
+        SeveralDecks.set_paired("s2aa")
+        pairing.mark_listener("s2aa", True)
+        b, cable, nets = self.fakes("s2aa")
+        self.assertTrue(nets["s2aa"].wanted())  # paired, the cable empty: looked for
+        cable.open()
+        self.listen(cable, "s2aa", kind="usb")
+        self.assertFalse(nets["s2aa"].wanted())  # listening on the cable: its Wi-Fi link rests
+        nets["s2aa"].calls.clear()
+        cable.lose()
+        self.assertIn("poke", nets["s2aa"].calls)
+        self.assertTrue(nets["s2aa"].wanted())
+
     def test_a_silent_cable_gives_the_active_wifi_deck_back_its_link(self):
         SeveralDecks.set_paired("s3aa")
         b, cable, nets = self.fakes("s3aa")
