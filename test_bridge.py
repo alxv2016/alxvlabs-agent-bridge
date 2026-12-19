@@ -1354,6 +1354,75 @@ class Questions(unittest.TestCase):
         self.assertEqual(d.agents["s1"].state, "working")
         self.assertEqual(d.request_uses, {})
 
+    def test_an_allow_in_the_terminal_closes_the_request_as_its_tool_starts(self):
+        d = Deck()
+        d.feed("hook", h("PreToolUse", tool_name="Bash", tool_use_id="toolu_1", tool_input={"command": "make"}), 0)
+        d.feed("hook", h("PermissionRequest", tool_name="Bash", tool_input={"command": "make"}), 1)
+        self.assertEqual(d.agents["s1"].state, "needs_you")
+        self.assertEqual(d.feed("transcript", {"session_id": "s1", "tool_started": ["toolu_0"]}, 2), [])
+        out = d.feed("transcript", {"session_id": "s1", "tool_started": ["toolu_1"]}, 3)
+        self.assertEqual(out[0], {"type": "close", "id": 1, "reason": "answered_elsewhere"})
+        self.assertEqual(out[1]["state"], "working")
+        out = d.feed("hook", h("PostToolUse", tool_name="Bash", tool_use_id="toolu_1"), 180)
+        self.assertNotIn("close", [r["type"] for r in out])
+
+    def test_another_call_of_the_tool_leaves_a_request_waiting(self):
+        d = Deck()
+        for use, command in (("toolu_1", "make"), ("toolu_2", "ls")):  # Two calls at once, the second needing no answer
+            d.feed("hook", h("PreToolUse", tool_name="Bash", tool_use_id=use, tool_input={"command": command}), 0)
+        d.feed("hook", h("PermissionRequest", tool_name="Bash", tool_input={"command": "make"}), 1)
+        d.feed("transcript", {"session_id": "s1", "tool_started": ["toolu_2"]}, 2)
+        d.feed("hook", h("PostToolUse", tool_name="Bash", tool_use_id="toolu_2"), 3)
+        self.assertEqual(d.agents["s1"].state, "needs_you")
+        d.feed("hook", h("PostToolUse", tool_name="Bash", tool_use_id="toolu_9", agent_id="a1", agent_type="Plan"), 4)
+        self.assertEqual(list(d.requests), [1])  # Nor a sub-agent's call
+        d.feed("transcript", {"session_id": "s1", "tool_started": ["toolu_1"]}, 5)
+        self.assertEqual(d.agents["s1"].state, "working")
+
+    def test_a_request_with_an_input_no_call_had_holds_none_of_several(self):
+        d = Deck()
+        for use in ("toolu_1", "toolu_2"):
+            d.feed("hook", h("PreToolUse", tool_name="Bash", tool_use_id=use, tool_input={"command": use}), 0)
+        d.feed("hook", h("PermissionRequest", tool_name="Bash", tool_input={"command": "changed by a hook"}), 1)
+        self.assertEqual(d.request_uses, {})
+        d.feed("hook", h("PostToolUse", tool_name="Bash", tool_use_id="toolu_1"), 2)
+        self.assertEqual(d.requests, {})
+
+    def test_the_transcript_says_which_tool_calls_started(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "s.jsonl")
+            with open(path, "w") as f:
+                f.write(json.dumps({"type": "call-started", "toolUseId": "toolu_1", "name": "Bash"}) + "\n")
+            out = Transcripts().observe(h("PermissionRequest", transcript_path=path))
+            self.assertEqual(out, [{"session_id": "s1", "tool_started": ["toolu_1"]}])
+
+    def test_an_allow_reaches_the_decks_while_its_tool_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, out = os.path.join(tmp, "s.jsonl"), io.StringIO()
+            b = bridge.Bridge(None, out)
+            call = {"tool_name": "Bash", "tool_input": {"command": "make"}, "transcript_path": path}
+            b.take("hook", h("PreToolUse", tool_use_id="toolu_1", **call))
+            b.take("hook", h("PermissionRequest", **call))
+            b.watch_transcripts()
+            self.assertEqual(b.deck.agents["s1"].state, "needs_you")
+            with open(path, "w") as f:
+                f.write(json.dumps({"type": "call-started", "toolUseId": "toolu_1", "name": "Bash"}) + "\n")
+            b.watch_transcripts()
+            self.assertIn({"type": "close", "id": 1, "reason": "answered_elsewhere"},
+                          [json.loads(line) for line in out.getvalue().splitlines()])
+            self.assertEqual(b.deck.agents["s1"].state, "working")
+
+    def test_a_finished_sub_agents_last_tool_heard_late_leaves_it_done(self):
+        d = Deck()
+        sub = {"agent_id": "a1", "agent_type": "Explore"}
+        d.feed("hook", h("SubagentStart", **sub), 0)
+        d.feed("hook", h("PreToolUse", tool_name="Bash", tool_use_id="toolu_1", tool_input={}, **sub), 1)
+        d.feed("hook", h("SubagentStop", **sub), 2)
+        self.assertEqual(d.feed("hook", h("PostToolUse", tool_name="Bash", tool_use_id="toolu_1", **sub), 2.05), [])
+        self.assertEqual(d.agents["s1/a1"].state, "done")
+        d.feed("hook", h("PreToolUse", tool_name="Read", tool_use_id="toolu_2", tool_input={}, **sub), 60)
+        self.assertEqual(d.agents["s1/a1"].state, "working")  # Resumed
+
     def test_the_transcript_says_which_tool_calls_ended(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "s.jsonl")

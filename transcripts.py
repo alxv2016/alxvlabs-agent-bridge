@@ -16,6 +16,8 @@ a recording replays with no transcript on disk (DESIGN.md §3):
     {"session_id", "agent_id", "description"}                 # a sub-agent's, once
     {"session_id", "agent_id"?, "tool_results"}               # the tool calls that ended: their tool_use ids, a refused
                                                               # one's too, which no hook reports (DESIGN.md §4)
+    {"session_id", "tool_started"}                            # the tool calls that began to run: an allow in the
+                                                              # terminal, which no hook reports (DESIGN.md §4)
     {"session_id", "agent_id"?, "interrupted"}                # when a refusal or Esc ended the turn, in seconds since
                                                               # the epoch, which no hook reports either (DESIGN.md §3)
     {"session_id", "agent_id"?, "limit": {"window", "resets_at"}, "at"}
@@ -35,6 +37,9 @@ import os
 from datetime import datetime
 
 INTERRUPTED = "[Request interrupted by user"  # Claude Code's own line, `[R]` 2026-10-31 on Claude Code 2.1.314
+# The line a tool call gets as it begins to run, its permission given, `[R]` 2026-12-19 on Claude Code 2.1.353: in a
+# session's file for a call that may need one, in a sub-agent's never yet.
+STARTED = "call-started"
 LIMIT_WINDOWS = ("five_hour", "seven_day")  # A usage limit's `rateLimitType`, `[R]` 2026-11-01 on Claude Code 2.1.314
 
 
@@ -119,15 +124,17 @@ class Transcripts:
         self.titles: dict[str, str] = {}
         self.described: set[tuple] = set()
 
-    def _read(self, path: str, own: bool) -> tuple[tuple | None, str | None, list[str], float | None, tuple | None]:
+    def _read(self, path: str, own: bool) -> tuple[tuple | None, str | None, list[str], list[str], float | None,
+                                                   tuple | None]:
         """What a transcript adds since the last read: (model, context, output tokens, effort) of its newest response, a
-        new title, the tool calls that ended, when an interrupt no response came after ended the turn, and the newest
-        usage limit's (window, resets_at, at). A response's lines carry its final count `[R]` 2026-10-30. A
+        new title, the tool calls that began to run, those that ended, when an interrupt no response came after ended
+        the turn, and the newest usage limit's (window, resets_at, at). A response's lines carry its final count `[R]` 2026-10-30. A
         `<synthetic>` line is Claude Code's own, no response, a usage limit's among them. A sub-agent's own file marks
         every line `isSidechain`; in a session's file such a line is a sub-agent's (`own` False)."""
         tail = self.tails.setdefault(path, Tail(path))
         latest, title = None, None
         newest_id, written = None, 0
+        started: list[str] = []
         ended: list[str] = []
         interrupted, limit = None, None
         for d in tail.lines():
@@ -135,6 +142,8 @@ class Transcripts:
                 continue
             if d.get("type") == "ai-title" and d.get("aiTitle"):
                 title = str(d["aiTitle"])
+            if d.get("type") == STARTED and d.get("toolUseId"):
+                started.append(str(d["toolUseId"]))
             if d.get("type") == "assistant":
                 interrupted = None
             at = interrupted_at(d)
@@ -157,15 +166,17 @@ class Transcripts:
                 else:
                     written = max(written, out)
                 latest = (str(m.get("model") or ""), context, written, str(d.get("effort") or ""))
-        return latest, title, ended, interrupted, limit
+        return latest, title, started, ended, interrupted, limit
 
     def _context(self, sid: str, agent: str, path: str) -> list[dict]:
-        latest, title, ended, interrupted, limit = self._read(path, own=bool(agent))
+        latest, title, started, ended, interrupted, limit = self._read(path, own=bool(agent))
         out = []
         whose = {"agent_id": agent} if agent else {}
         if title and not agent and self.titles.get(sid) != title:
             self.titles[sid] = title
             out.append({"session_id": sid, "title": title})
+        if started:
+            out.append({"session_id": sid, "tool_started": started, **whose})
         if ended:
             out.append({"session_id": sid, "tool_results": ended, **whose})
         if interrupted is not None:

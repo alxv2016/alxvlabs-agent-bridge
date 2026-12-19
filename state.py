@@ -288,7 +288,7 @@ class Deck:
         self.asks: dict[int, Ask] = {}                   # request id -> the question it is
         self.notices: dict[int, str] = {}                # question id -> agent key: a question told to listeners only
         self.listen_questions = False  # A deck that only listens hears questions no deck takes (DESIGN.md §10.8)
-        self.tool_uses: dict[tuple[str, str], str] = {}  # (agent key, tool) -> the id of its latest PreToolUse
+        self.tool_uses: dict[tuple[str, str], dict[str, dict]] = {}  # (agent key, tool) -> its calls not ended: id, input
         self.request_uses: dict[int, str] = {}           # request id -> the tool call it holds
         self.asks_questions = False  # The attached deck takes "question" records: its hello's version says (§4)
         self.shows_idle = True  # The attached deck takes "idle" and `active`: its hello's version says, and an old
@@ -408,11 +408,13 @@ class Deck:
                 out.append(r)
         return out
 
-    def _close_for(self, key: str, reason: str = "answered_elsewhere", tool: str | None = None) -> list[dict]:
-        """Closes the open requests `key` made — all, or the oldest for `tool`."""
+    def _close_for(self, key: str, reason: str = "answered_elsewhere", tool: str | None = None,
+                   use: str = "") -> list[dict]:
+        """Closes the open requests `key` made — all, or the oldest for `tool`; with the ended call's id, `use`, never
+        one known to hold another call."""
         ids = [rid for rid, (k, t) in self.requests.items() if k == key and (tool is None or t == tool)]
         if tool is not None:
-            ids = ids[:1]
+            ids = [rid for rid in ids if not use or self.request_uses.get(rid, use) == use][:1]
         for rid in ids:
             self._forget(rid)
         out = [{"type": "close", "id": rid, "reason": reason} for rid in ids]
@@ -450,10 +452,13 @@ class Deck:
         self.request_uses.pop(rid, None)
         return self.requests.pop(rid, None)
 
-    def _hold_use(self, rid: int, key: str, tool: str) -> None:
-        use = self.tool_uses.get((key, tool))
-        if use:
-            self.request_uses[rid] = use
+    def _hold_use(self, rid: int, key: str, tool: str, tool_input: dict) -> None:
+        """The tool call request `rid` holds. A request does not name it, so it is the call with its input; with none,
+        as a hook may change an input, the only call there is."""
+        calls = self.tool_uses.get((key, tool), {})
+        same = [use for use, given in calls.items() if given == tool_input]
+        if same or len(calls) == 1:
+            self.request_uses[rid] = (same or list(calls))[-1]
 
     def _ended_elsewhere(self, rids: list[int], now: float) -> list[dict]:
         """Requests `rids` settled with no hook to say so: closed, and their agents work on."""
@@ -475,6 +480,8 @@ class Deck:
     def _turn_over(self, key: str, a: Agent, now: float) -> list[dict]:
         """Agent `key`'s turn ended: done, or in a previous chat idle, and a sub-agent there removed."""
         out = self._close_for(key)
+        for of in [of for of in self.tool_uses if of[0] == key]:
+            del self.tool_uses[of]  # A call refused gets no hook of its own
         if not a.active and "/" in key:
             out.append({"type": "remove", "id": self.agents.pop(key).id})  # A previous chat's: nothing to come back to
             return out
@@ -720,18 +727,23 @@ class Deck:
             a.set_state(WORKING, now)
             a.detail = tool_summary(h.get("tool_name", ""), h.get("tool_input", {}))
             if h.get("tool_use_id"):
-                self.tool_uses[(key, h.get("tool_name", ""))] = str(h["tool_use_id"])
+                calls = self.tool_uses.setdefault((key, h.get("tool_name", "")), {})
+                calls[str(h["tool_use_id"])] = h.get("tool_input", {})
         elif event in ("PostToolUse", "PostToolUseFailure", "PermissionDenied"):
             # The tool ran or was refused: a request it made was answered somewhere else. A sub-agent's
             # request is seen to carry agent_id (§15) though not documented to; looking on its session hedges.
-            self.tool_uses.pop((key, h.get("tool_name", "")), None)
-            closed = self._close_for(key, tool=h.get("tool_name"))
+            use = str(h.get("tool_use_id") or "")
+            self.tool_uses.get((key, h.get("tool_name", "")), {}).pop(use, None)
+            closed = self._close_for(key, tool=h.get("tool_name"), use=use)
             if not closed and key != sid:
-                closed = self._close_for(sid, tool=h.get("tool_name"))
+                closed = self._close_for(sid, tool=h.get("tool_name"), use=use)
                 if closed and not any(k == sid for k, _ in self.requests.values()):
                     self.agents[sid].set_state(WORKING, now)
             out += closed
-            if not any(k == key for k, _ in self.requests.values()):
+            # A sub-agent's last tool can be heard of after its SubagentStop: a finished one is not at work again for
+            # it. One resumed is heard of first by its SubagentStart or its PreToolUse (DESIGN.md §3).
+            late = key != sid and a.state == DONE
+            if not late and not any(k == key for k, _ in self.requests.values()):
                 a.set_state(WORKING, now)
         elif event == "PermissionRequest" and h.get("tool_name", "") in TERMINAL_ONLY:
             # The terminal is asking now, and the deck asks too: whichever is answered first settles it (DESIGN.md §4).
@@ -742,7 +754,7 @@ class Deck:
                 rid = self.next_request
                 self.next_request = self.next_request % 0xFFFFFFFF + 1
                 self.requests[rid] = (key, h["tool_name"])
-                self._hold_use(rid, key, h["tool_name"])
+                self._hold_use(rid, key, h["tool_name"], h.get("tool_input", {}))
                 self.asks[rid] = Ask(questions)
                 out += self._changed(now)  # The page shows Needs you before its question opens
                 record = question_record(rid, a.id, questions, 0)
@@ -767,7 +779,7 @@ class Deck:
             rid = self.next_request
             self.next_request = self.next_request % 0xFFFFFFFF + 1
             self.requests[rid] = (key, tool)
-            self._hold_use(rid, key, tool)
+            self._hold_use(rid, key, tool, h.get("tool_input", {}))
             a.set_state(NEEDS_YOU, now)
             a.detail = tool_summary(tool, h.get("tool_input", {}))
             out += self._changed(now)  # The page shows Needs you before its request opens
@@ -827,9 +839,10 @@ class Deck:
         a = self.agents.get(f"{sid}/{agent}" if agent else sid)
         if a is None:
             return []
-        if t.get("tool_results"):
-            ended = set(t["tool_results"])
-            return self._ended_elsewhere([r for r, use in self.request_uses.items() if use in ended], now)
+        if t.get("tool_started") or t.get("tool_results"):
+            # Allowed in the terminal, the call running now; or over, one refused among them (DESIGN.md §4)
+            settled = {*t.get("tool_started", ()), *t.get("tool_results", ())}
+            return self._ended_elsewhere([r for r, use in self.request_uses.items() if use in settled], now)
         if isinstance(t.get("limit"), dict):
             return self._limit_line(f"{sid}/{agent}" if agent else sid, a, t, now)
         if t.get("interrupted") is not None:
